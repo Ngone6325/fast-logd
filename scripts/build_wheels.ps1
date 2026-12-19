@@ -3,7 +3,7 @@
 Build release Windows wheels (bundling `fast-logd.exe` inside each wheel) for uv / pip distribution.
 #>
 param(
-    [string[]]$PythonVersions = @("3.10", "3.11", "3.12", "3.13", "3.14", "3.15"),
+    [string[]]$PythonVersions = @("3.10", "3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"),
     [string]$OutDir = "dist"
 )
 

@@ -43,7 +43,10 @@ fn next_trace_id() -> String {
 }
 
 /// High-performance, GIL-free multi-sink async batch logging client for `fast-logd`.
-#[pyclass]
+///
+/// Declared `frozen` so free-threaded Python (`3.14t` / `3.15t`) threads call methods in true
+/// parallelism without any runtime PyClass borrow lock.
+#[pyclass(frozen)]
 pub struct LogClient {
     inner: AsyncBatchSender,
     trace_id_var: RwLock<Option<Py<PyAny>>>,
@@ -252,12 +255,7 @@ impl LogClient {
         let message = format_logging_message(py, msg, args)?;
         let resolved_trace_id = match trace_id {
             Some(t) => t.to_string(),
-            None => self
-                .trace_id_var
-                .read()
-                .ok()
-                .map(|g| read_contextvar_str(py, g.as_ref()))
-                .unwrap_or_default(),
+            None => self.read_trace_id(py),
         };
 
         let entry = RecordLog {
@@ -417,6 +415,16 @@ impl LogClient {
 }
 
 impl LogClient {
+    #[inline]
+    fn read_trace_id(&self, py: Python<'_>) -> String {
+        let var = self
+            .trace_id_var
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|v| v.clone_ref(py)));
+        read_contextvar_str(py, var.as_ref())
+    }
+
     fn enqueue_structured(
         &self,
         py: Python<'_>,
@@ -453,12 +461,7 @@ impl LogClient {
 
         let resolved_trace_id = match trace_id {
             Some(t) => t,
-            None => self
-                .trace_id_var
-                .read()
-                .ok()
-                .map(|g| read_contextvar_str(py, g.as_ref()))
-                .unwrap_or_default(),
+            None => self.read_trace_id(py),
         };
 
         let entry = StructuredLog {
@@ -494,7 +497,7 @@ fn extract_field_value(val: &Bound<'_, PyAny>) -> PyResult<FieldValue> {
     Ok(FieldValue::Str(val.str()?.to_string()))
 }
 
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn _fast_logd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LogClient>()?;
     m.add_function(wrap_pyfunction!(next_trace_id, m)?)?;

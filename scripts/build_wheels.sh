@@ -19,7 +19,7 @@ mkdir -p "$ROOT/dist"
 ARGS=(build --release --out "$ROOT/dist")
 VERSIONS=("${@}")
 if [ ${#VERSIONS[@]} -eq 0 ]; then
-    VERSIONS=(3.10 3.11 3.12 3.13 3.14 3.15)
+    VERSIONS=(3.10 3.11 3.12 3.13 3.14 3.14t 3.15 3.15t)
 fi
 for ver in "${VERSIONS[@]}"; do
     if py="$(uv python find "$ver" 2>/dev/null)"; then

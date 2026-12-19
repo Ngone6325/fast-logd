@@ -9,6 +9,8 @@ import multiprocessing
 import os
 import subprocess
 import sys
+import sysconfig
+import threading
 import time
 import types
 import zipfile
@@ -557,7 +559,7 @@ def test_asyncio_concurrent_tasks_trace_id_integrity(daemon: DaemonHandle) -> No
         assert any(tid in line and f"done={idx:02d}" in line for line in lines)
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork() only")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux fork() only (macOS forbids multi-threaded fork)")
 def test_posix_fork_auto_recovers_background_sender(daemon: DaemonHandle) -> None:
     fork_log = daemon.log_dir / "forked.log"
     client = fast_logd.configure(addr=daemon.addr, console=False, file=fork_log, level="INFO")
@@ -583,3 +585,64 @@ def test_posix_fork_auto_recovers_background_sender(daemon: DaemonHandle) -> Non
         assert "before-fork-parent" in text
         assert f"from-child-pid={pid}" in text
         assert "after-fork-parent" in text
+
+
+def test_multithread_parallel_logging_and_free_threaded_gil_disabled(
+    daemon: DaemonHandle,
+) -> None:
+    """Verify true multi-threaded safety (and GIL stays disabled on 3.14t / 3.15t)."""
+    is_free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    if is_free_threaded:
+        assert hasattr(sys, "_is_gil_enabled")
+        assert sys._is_gil_enabled() is False, "importing fast_logd must not re-enable the GIL"
+        # Fresh subprocess with `-W error::RuntimeWarning` proves zero GIL-reenable warning.
+        check = subprocess.run(
+            [
+                sys.executable,
+                "-W",
+                "error::RuntimeWarning",
+                "-c",
+                "import sys, fast_logd; assert sys._is_gil_enabled() is False",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert check.returncode == 0, check.stderr
+
+    mt_log = daemon.log_dir / "multithread.log"
+    client = fast_logd.configure(addr=daemon.addr, console=False, file=mt_log, level="INFO")
+    lg = logging.getLogger("mt.parallel")
+
+    num_threads = 8
+    per_thread = 250
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(num_threads)
+
+    def run_thread(tid: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            with fast_logd.trace_context(f"thr-{tid}"):
+                for seq in range(per_thread):
+                    lg.info("thread=%d seq=%d ok=1", tid, seq)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_thread, args=(t,)) for t in range(num_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert not errors, errors
+    assert client.flush(5000)
+    assert client.stats()["dropped"] == 0
+
+    lines = mt_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == num_threads * per_thread
+    for t in range(num_threads):
+        tag = f"trace=thr-{t}"
+        t_lines = [line for line in lines if tag in line]
+        assert len(t_lines) == per_thread
+        assert all(f"thread={t} " in line and line.endswith("ok=1") for line in t_lines)

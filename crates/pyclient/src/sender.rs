@@ -369,6 +369,7 @@ struct SenderWorker {
     last_send: Instant,
     next_reconnect_at: Instant,
     backoff: Duration,
+    has_connected_once: bool,
 }
 
 impl SenderWorker {
@@ -394,6 +395,7 @@ impl SenderWorker {
             last_send: now,
             next_reconnect_at: now,
             backoff: Duration::from_millis(50),
+            has_connected_once: false,
         }
     }
 
@@ -758,6 +760,10 @@ impl SenderWorker {
                     }
                 }
 
+                if self.has_connected_once {
+                    self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+                }
+                self.has_connected_once = true;
                 self.stream = Some(stream);
                 self.backoff = Duration::from_millis(50);
                 self.next_reconnect_at = now;
@@ -901,9 +907,7 @@ impl SenderWorker {
                 }
                 Err(_) => {
                     self.stream = None;
-                    if attempt == 0 {
-                        self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
-                    } else {
+                    if attempt == 1 {
                         self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
                     }
                 }

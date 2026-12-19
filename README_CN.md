@@ -34,7 +34,8 @@ Python Worker 1..N (PyO3 LogClient)
 ### 核心特性
 
 - **零文件锁、零乱行**：无论启动多少个 Worker，每个 `.log` 文件在 `fast-logd` 进程内只由唯一写线程顺序落盘。
-- **精确行号 + 高性能**：通过 CPython C-API（`PyEval_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetLineNumber` / `PyContextVar_Get`）直接在 Rust 侧读取调用行号与上下文 `trace_id`。
+- **精确行号 + 高性能**：通过 CPython C-API（`PyThreadState_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetLineNumber` / `PyContextVar_Get`）直接在 Rust 侧读取调用行号与上下文 `trace_id`。
+- **原生支持无 GIL Python（`3.14t` / `3.15t`）**：模块声明 `#[pymodule(gil_used = false)]` 与 `#[pyclass(frozen)]`，导入后保持 `sys._is_gil_enabled() == False`，多线程真正零锁并行写日志。
 - **纯 Python 极简配置，不强制任何 YAML**：一行 `fast_logd.configure(...)` 或动态 `add_file()` / `add_console()` 即可使用；如需配置文件，也提供完全可选的通用 YAML / dict 加载器（`fast-logd[yaml]`）。
 - **自定义模板与彩色控制台**：内置预编译 Loguru 兼容 `format` 模板（支持 `{time:...}`、`{level:<8}`、`{name}:{line}`、`{trace_id}`、`{pid}`、`{extra[key]}` 与 `<green>`/`<cyan>`/`<level>` 标签，文件自动去色），同时支持 `serialize=True` 输出标准 JSONL。
 - **安全轮转、异步压缩与保留策略**：支持 `"100 MB"`、`"00:00"`、`"100 MB, 00:00"` 组合轮转，独立后台线程异步 `gz` / `zip` / `zst` 压缩，支持 `"7 days"` / `"10 files"` 自动清理。
@@ -281,7 +282,7 @@ print(fast_logd.stats())
 
 ## 从源码编译与运行测试
 
-需要 Rust 工具链（`1.85+`）与 Python `3.10–3.15`（`uv` / `maturin` / `pytest`）：
+需要 Rust 工具链（`1.85+`）与 Python `3.10–3.15`（含无 GIL 版 `3.14t` / `3.15t`，`uv` / `maturin` / `pytest`）：
 
 ```bash
 # 1. 运行 Rust 代码检查与单元测试

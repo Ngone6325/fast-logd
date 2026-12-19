@@ -5,26 +5,25 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyString, PyTuple};
 
-/// Read the exact Python caller line number via CPython C-API (`PyEval_GetFrame` + `PyFrame_GetBack`
-/// + `PyFrame_GetLineNumber`), avoiding `sys._getframe` + `os.path.normcase` overhead (~30-80ns).
+/// Read the exact Python caller line number via CPython C-API (`PyThreadState_GetFrame`,
+/// `PyFrame_GetBack`, `PyFrame_GetLineNumber`), avoiding `sys._getframe` + `os.path.normcase`
+/// overhead (~30-80ns) while using strong references safe on free-threaded (`3.14t`/`3.15t`) builds.
 ///
 /// - `skip_frames == 0`: line number of the immediate Python frame invoking the Rust function.
 /// - `skip_frames == 1`: caller of a 1-level Python wrapper (e.g. `FastLogger.info`).
 #[cfg(not(PyPy))]
 #[inline]
 pub fn caller_lineno(_py: Python<'_>, skip_frames: usize) -> u32 {
-    // SAFETY: Holding `Python<'_>` guarantees the GIL is held and CPython frame APIs are safe.
+    // SAFETY: Holding `Python<'_>` guarantees the current thread is attached to the Python runtime
+    // (both GIL-enabled and free-threaded `Py_GIL_DISABLED` builds). `PyThreadState_GetFrame` and
+    // `PyFrame_GetBack` both return strong references, which we release with `Py_DECREF`.
     unsafe {
-        let cur = ffi::PyEval_GetFrame();
-        if cur.is_null() {
+        let tstate = ffi::PyThreadState_Get();
+        if tstate.is_null() {
             return 0;
         }
-        if skip_frames == 0 {
-            return ffi::PyFrame_GetLineNumber(cur).max(0) as u32;
-        }
-
-        let mut owned = ffi::PyFrame_GetBack(cur);
-        for _ in 1..skip_frames {
+        let mut owned = ffi::PyThreadState_GetFrame(tstate);
+        for _ in 0..skip_frames {
             if owned.is_null() {
                 return 0;
             }

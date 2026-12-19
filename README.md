@@ -34,7 +34,8 @@ Python Worker 1..N (PyO3 LogClient)
 ### Key Features
 
 - **Zero file locks, zero corrupted lines**: Every target `.log` file has one exclusive writer thread inside `fast-logd`, regardless of how many worker processes write to it.
-- **Exact line numbers at C-API speed**: `FastLogger` inspects `PyEval_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetLineNumber` and `PyContextVar_Get` directly in Rust.
+- **Exact line numbers at C-API speed**: `FastLogger` inspects `PyThreadState_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetLineNumber` and `PyContextVar_Get` directly in Rust.
+- **Native Free-Threaded Python (`3.14t` / `3.15t`)**: Declared with `#[pymodule(gil_used = false)]` and `#[pyclass(frozen)]` so importing `fast_logd` keeps the GIL disabled (`sys._is_gil_enabled() == False`) and executes in true multi-thread parallelism.
 - **Pure Python API, zero config files required**: Configure in one line with `fast_logd.configure(...)` or add sinks dynamically with `add_file()` / `add_console()`. Optional YAML/dict loading is also available (`fast-logd[yaml]`).
 - **Pre-compiled Loguru-compatible formatting & ANSI colors**: Supports `{time:YYYY-MM-DD HH:mm:ss.SSS}`, `{level:<8}`, `{name}:{line}`, `{trace_id}`, `{pid}`, `{extra[key]}`, `<green>`/`<cyan>`/`<level>` tags (auto-stripped on file sinks), and `serialize=True` JSONL output.
 - **Safe rotation, async compression & retention**: Size (`"100 MB"`), daily/time (`"00:00"`), combined (`"100 MB, 00:00"`), async `gz` / `zip` / `zst` compression, and `"7 days"` / `"10 files"` retention pruning.
@@ -281,7 +282,7 @@ print(fast_logd.stats())
 
 ## Building from Source & Running Tests
 
-Requirements: Rust toolchain (`1.85+`) and Python `3.10–3.15` (`uv` / `maturin` / `pytest`).
+Requirements: Rust toolchain (`1.85+`) and Python `3.10–3.15` (including free-threaded `3.14t` / `3.15t`, `uv` / `maturin` / `pytest`).
 
 ```bash
 # 1. Run Rust linter & unit tests
