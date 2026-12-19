@@ -475,7 +475,18 @@ def test_zip_zstd_compression_and_numbered_rotation(daemon: DaemonHandle) -> Non
     while time.monotonic() < deadline:
         zip_backups = sorted(daemon.log_dir.glob("zipped.log.*.zip"))
         zst_backups = sorted(daemon.log_dir.glob("zstded.*.log.zst"))
-        if zip_backups and zst_backups:
+        pending_tmp = list(daemon.log_dir.glob("*.tmp"))
+        pending_zip_raw = [
+            p for p in daemon.log_dir.glob("zipped.log.*") if p.suffix != ".zip"
+        ]
+        pending_zst_raw = list(daemon.log_dir.glob("zstded.*.log"))
+        if (
+            1 <= len(zip_backups) <= 2
+            and 1 <= len(zst_backups) <= 2
+            and not pending_tmp
+            and not pending_zip_raw
+            and not pending_zst_raw
+        ):
             break
         time.sleep(0.05)
 

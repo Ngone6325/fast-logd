@@ -312,6 +312,18 @@ impl WriterState {
     }
 
     fn rotate_numbered(&self) -> io::Result<Option<PathBuf>> {
+        // When numbered backups are combined with async compression, ensure any prior
+        // `app.log.1` compression finishes before shifting `.1` -> `.2` (prevents Windows
+        // sharing violations and preserves every rotated archive under rapid burst rotation).
+        if self.config.compression != CompressionKind::None {
+            if let Some(maint_tx) = &self.maint_tx {
+                let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+                if maint_tx.send(MaintMsg::Flush(ack_tx)).is_ok() {
+                    let _ = ack_rx.recv_timeout(Duration::from_secs(10));
+                }
+            }
+        }
+
         let max_backups = self.config.max_backups;
         if max_backups == 0 && self.config.retention_days == 0 {
             if self.config.path.exists() {
