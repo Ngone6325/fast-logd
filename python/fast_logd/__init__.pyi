@@ -10,6 +10,7 @@ __version__: str
 TRACE_ID: ContextVar[str]
 
 def next_trace_id() -> str: ...
+def redact_json(payload: Union[bytes, str], keys: Sequence[str], mask: str = "******") -> str: ...
 def get_trace_id() -> str: ...
 def set_trace_id(value: str) -> Token[str]: ...
 def trace_context(trace_id: Optional[str] = None) -> AbstractContextManager[str]: ...
@@ -71,6 +72,25 @@ class LogClient:
         lineno: int,
         message: str,
         trace_id: str = "",
+        exc_text: Optional[str] = None,
+    ) -> bool: ...
+    def emit_event(
+        self,
+        levelno: int,
+        levelname: str,
+        logger_name: str,
+        message: str,
+        *,
+        trace_id: Optional[str] = None,
+        fields: Optional[Dict[str, Any]] = None,
+        include_fields_in_text: bool = True,
+        raw_pairs: Optional[Any] = None,
+        raw_pairs_key: str = "headers",
+        raw_payload: Optional[Union[bytes, str]] = None,
+        raw_payload_key: str = "body",
+        max_payload_bytes: int = 0,
+        redact_keys: Optional[Sequence[str]] = None,
+        redact_mask: str = "******",
         exc_text: Optional[str] = None,
     ) -> bool: ...
     def log(self, level: str, message: str, **kwargs: Any) -> bool: ...

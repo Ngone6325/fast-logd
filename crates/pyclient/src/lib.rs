@@ -1,4 +1,5 @@
 mod frame;
+mod redact;
 mod router;
 mod sender;
 mod template;
@@ -10,12 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use fast_logd_protocol::{RegisterSinkSpec, DEFAULT_SINK_ID};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
 
 use crate::frame::{caller_lineno, format_logging_message, read_contextvar_str};
+use crate::redact::redact_json_bytes;
 use crate::router::{parse_level_name, FormatStyle, SinkTarget};
 use crate::sender::{
-    now_millis, AsyncBatchSender, FieldValue, RecordLog, SenderConfig, StructuredLog,
+    now_millis, AsyncBatchSender, EventLog, FieldValue, RecordLog, SenderConfig, StructuredLog,
 };
 use crate::template::CompiledTemplate;
 
@@ -40,6 +42,26 @@ fn next_trace_hex() -> String {
 #[pyfunction]
 fn next_trace_id() -> String {
     next_trace_hex()
+}
+
+/// Redact sensitive keys inside a JSON (or `k=v&...` form) payload using Rust (`serde_json`),
+/// releasing the GIL during processing.
+#[pyfunction]
+#[pyo3(signature = (payload, keys, mask = "******"))]
+fn redact_json(
+    py: Python<'_>,
+    payload: &Bound<'_, PyAny>,
+    keys: Vec<String>,
+    mask: &str,
+) -> PyResult<String> {
+    let raw = extract_bytes(payload)?;
+    let keys_lower: Vec<String> = keys
+        .into_iter()
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mask_owned = mask.to_string();
+    Ok(py.detach(|| redact_json_bytes(&raw, &keys_lower, &mask_owned)))
 }
 
 /// High-performance, GIL-free multi-sink async batch logging client for `fast-logd`.
@@ -310,6 +332,106 @@ impl LogClient {
         self.inner.try_enqueue_record(entry)
     }
 
+    /// Generic off-GIL structured event entry point supporting raw key-value pairs
+    /// (e.g. ASGI headers, gRPC metadata) and raw byte payloads (e.g. JSON/form bodies)
+    /// redacted and formatted completely off the Python event loop / GIL.
+    #[pyo3(signature = (
+        levelno,
+        levelname,
+        logger_name,
+        message,
+        *,
+        trace_id = None,
+        fields = None,
+        include_fields_in_text = true,
+        raw_pairs = None,
+        raw_pairs_key = "headers",
+        raw_payload = None,
+        raw_payload_key = "body",
+        max_payload_bytes = 0,
+        redact_keys = None,
+        redact_mask = "******",
+        exc_text = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_event(
+        &self,
+        py: Python<'_>,
+        levelno: u8,
+        levelname: &str,
+        logger_name: &str,
+        message: &str,
+        trace_id: Option<&str>,
+        fields: Option<&Bound<'_, PyDict>>,
+        include_fields_in_text: bool,
+        raw_pairs: Option<&Bound<'_, PyAny>>,
+        raw_pairs_key: &str,
+        raw_payload: Option<&Bound<'_, PyAny>>,
+        raw_payload_key: &str,
+        max_payload_bytes: usize,
+        redact_keys: Option<Vec<String>>,
+        redact_mask: &str,
+        exc_text: Option<&str>,
+    ) -> PyResult<bool> {
+        if !self.inner.is_enabled(levelno, logger_name) {
+            self.inner.stats().filtered.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+
+        let resolved_trace_id = match trace_id {
+            Some(t) => t.to_string(),
+            None => self.read_trace_id(py),
+        };
+
+        let mut field_vec = match fields {
+            Some(dict) => Vec::with_capacity(dict.len()),
+            None => Vec::new(),
+        };
+        if let Some(dict) = fields {
+            for (k, v) in dict.iter() {
+                let key = k.extract::<String>()?;
+                let val = extract_field_value(&v)?;
+                field_vec.push((key, val));
+            }
+        }
+
+        let extracted_pairs = match raw_pairs {
+            Some(obj) => Some(extract_raw_pairs(obj)?),
+            None => None,
+        };
+        let extracted_payload = match raw_payload {
+            Some(obj) => Some(extract_bytes(obj)?),
+            None => None,
+        };
+        let normalized_keys = redact_keys
+            .unwrap_or_default()
+            .into_iter()
+            .map(|k| k.to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        let entry = EventLog {
+            ts_millis: now_millis(),
+            levelno,
+            levelname: levelname.to_string(),
+            logger_name: logger_name.to_string(),
+            pid: self.inner.current_pid(),
+            trace_id: resolved_trace_id,
+            message: message.to_string(),
+            fields: field_vec,
+            include_fields_in_text,
+            raw_pairs_key: raw_pairs_key.to_string(),
+            raw_pairs: extracted_pairs,
+            raw_payload_key: raw_payload_key.to_string(),
+            raw_payload: extracted_payload,
+            max_payload_bytes,
+            redact_keys: normalized_keys,
+            redact_mask: redact_mask.to_string(),
+            exc_text: exc_text.map(str::to_string),
+        };
+        Ok(self.inner.try_enqueue_event(entry))
+    }
+
     #[pyo3(signature = (level, message, **kwargs))]
     fn log(
         &self,
@@ -478,6 +600,55 @@ impl LogClient {
     }
 }
 
+fn extract_raw_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    if let Ok(list) = obj.cast::<PyList>() {
+        let mut out = Vec::with_capacity(list.len());
+        for item in list.iter() {
+            if let Ok(tup) = item.cast::<PyTuple>() {
+                if tup.len() == 2 {
+                    let k = extract_bytes(&tup.get_item(0)?)?;
+                    let v = extract_bytes(&tup.get_item(1)?)?;
+                    out.push((k, v));
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut out = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            out.push((extract_bytes(&k)?, extract_bytes(&v)?));
+        }
+        return Ok(out);
+    }
+
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let item = item?;
+        if let Ok(tup) = item.cast::<PyTuple>() {
+            if tup.len() == 2 {
+                out.push((
+                    extract_bytes(&tup.get_item(0)?)?,
+                    extract_bytes(&tup.get_item(1)?)?,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn extract_bytes(val: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(b) = val.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    if let Ok(s) = val.extract::<String>() {
+        return Ok(s.into_bytes());
+    }
+    Ok(val.str()?.to_string().into_bytes())
+}
+
 fn extract_field_value(val: &Bound<'_, PyAny>) -> PyResult<FieldValue> {
     if val.is_none() {
         return Ok(FieldValue::Null);
@@ -501,5 +672,6 @@ fn extract_field_value(val: &Bound<'_, PyAny>) -> PyResult<FieldValue> {
 fn _fast_logd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LogClient>()?;
     m.add_function(wrap_pyfunction!(next_trace_id, m)?)?;
+    m.add_function(wrap_pyfunction!(redact_json, m)?)?;
     Ok(())
 }

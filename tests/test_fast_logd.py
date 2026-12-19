@@ -657,3 +657,62 @@ def test_multithread_parallel_logging_and_free_threaded_gil_disabled(
         t_lines = [line for line in lines if tag in line]
         assert len(t_lines) == per_thread
         assert all(f"thread={t} " in line and line.endswith("ok=1") for line in t_lines)
+
+
+def test_emit_event_off_gil_redaction_text_and_jsonl(daemon: DaemonHandle) -> None:
+    text_log = daemon.log_dir / "event.log"
+    json_log = daemon.log_dir / "event.jsonl"
+
+    client = fast_logd.configure(addr=daemon.addr, console=False)
+    fast_logd.add_file(text_log, level="INFO")
+    fast_logd.add_file(json_log, level="INFO", serialize=True)
+
+    # Direct standalone helper
+    redacted_str = fast_logd.redact_json(
+        b'{"user":"alice","nested":{"password":"secret","ok":1}}',
+        ["password"],
+        "***",
+    )
+    assert "secret" not in redacted_str
+    assert "***" in redacted_str
+
+    with fast_logd.trace_context("ev-trace-1"):
+        ok = client.emit_event(
+            20,
+            "INFO",
+            "generic.worker",
+            "POST /login 200 1.25ms",
+            fields={"method": "POST", "status": 200, "duration_ms": 1.25, "api_key": "k-999"},
+            include_fields_in_text=False,
+            raw_pairs=[(b"authorization", b"Bearer secret-tok"), (b"user-agent", b"pytest")],
+            raw_pairs_key="headers",
+            raw_payload=b'{"user":"alice","password":"my-password","nested":{"client_secret":"s1"}}',
+            raw_payload_key="body",
+            max_payload_bytes=0,
+            redact_keys=["authorization", "password", "secret", "api_key"],
+            redact_mask="******",
+        )
+        assert ok
+
+    assert client.flush(3000)
+
+    text = text_log.read_text(encoding="utf-8")
+    assert "trace=ev-trace-1" in text
+    assert "POST /login 200 1.25ms" in text
+    assert "Bearer secret-tok" not in text
+    assert "my-password" not in text
+    assert "s1" not in text
+    assert '"authorization":"******"' in text
+    assert '"password":"******"' in text
+
+    rows = [json.loads(line) for line in json_log.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["trace_id"] == "ev-trace-1"
+    assert row["status"] == 200
+    assert row["api_key"] == "******"
+    assert row["headers"]["authorization"] == "******"
+    assert row["headers"]["user-agent"] == "pytest"
+    assert row["body"]["user"] == "alice"
+    assert row["body"]["password"] == "******"
+    assert row["body"]["nested"]["client_secret"] == "******"

@@ -240,6 +240,10 @@ fast_logd.install_loguru_sink("127.0.0.1:19527")
 logger.info("routed through fast-logd with zero file lock contention")
 ```
 
+### FastAPI / ASGI 扩展（`fast-logd-asgi`）
+
+如需在 FastAPI / Starlette / Litestar 中零双次读 Body 记录访问与审计日志，并利用 `LogClient.emit_event` 在 Rust 后台脱 GIL 完成敏感头与 JSON Body 脱敏，请搭配使用官方独立扩展库 **[fast-logd-asgi](https://github.com/Ngone6325/fast-logd-asgi)**。
+
 ### 运行时监控指标
 
 通过 `fast_logd.stats()` 获取实时计数器，方便接入 Prometheus / 健康检查：

@@ -13,6 +13,7 @@ use fast_logd_protocol::{
     DEFAULT_SINK_ID, FRAME_SYNC_ACK, FRAME_SYNC_REQ,
 };
 
+use crate::redact::{key_matches_redact, process_raw_payload, redact_raw_pairs, ProcessedPayload};
 use crate::router::{FilterIndex, FormatStyle, SinkRule, SinkTarget};
 use crate::template::{CompiledTemplate, RenderContext};
 
@@ -65,11 +66,35 @@ pub struct RecordLog {
     pub exc_text: Option<String>,
 }
 
+/// Generic off-GIL structured event supporting raw key-value pairs (e.g. headers/metadata)
+/// and raw byte payloads (e.g. JSON/form bodies) redacted & formatted on the Rust background thread.
+#[derive(Debug, Clone)]
+pub struct EventLog {
+    pub ts_millis: i64,
+    pub levelno: u8,
+    pub levelname: String,
+    pub logger_name: String,
+    pub pid: u32,
+    pub trace_id: String,
+    pub message: String,
+    pub fields: Vec<(String, FieldValue)>,
+    pub include_fields_in_text: bool,
+    pub raw_pairs_key: String,
+    pub raw_pairs: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    pub raw_payload_key: String,
+    pub raw_payload: Option<Vec<u8>>,
+    pub max_payload_bytes: usize,
+    pub redact_keys: Vec<String>,
+    pub redact_mask: String,
+    pub exc_text: Option<String>,
+}
+
 /// Internal commands sent over the lock-free bounded channel to the Rust sender thread.
 pub enum ClientMsg {
     RawLine { sink_id: u16, line: String },
     Structured(StructuredLog),
     Record(RecordLog),
+    Event(EventLog),
     AddSink(SinkRule),
     Flush(Sender<bool>),
     Shutdown(Sender<bool>),
@@ -237,6 +262,13 @@ impl AsyncBatchSender {
     }
 
     #[inline]
+    pub fn try_enqueue_event(&self, entry: EventLog) -> bool {
+        let _ = self.current_pid();
+        let levelno = entry.levelno;
+        self.try_send(ClientMsg::Event(entry), levelno)
+    }
+
+    #[inline]
     fn try_send(&self, msg: ClientMsg, levelno: u8) -> bool {
         let res = match self.runtime.read() {
             Ok(rt) => rt.tx.try_send(msg),
@@ -263,6 +295,10 @@ impl AsyncBatchSender {
         match msg {
             ClientMsg::Record(e) => format_record_text(e, false, &mut buf),
             ClientMsg::Structured(e) => format_structured_text(e, false, &mut buf),
+            ClientMsg::Event(e) => {
+                let prepared = PreparedEvent::from_entry(e);
+                format_event_text(e, &prepared, false, &mut buf);
+            }
             ClientMsg::RawLine { line, .. } => append_raw_line(line, &mut buf),
             _ => return,
         }
@@ -466,6 +502,10 @@ impl SenderWorker {
                 self.route_record(&entry);
                 false
             }
+            ClientMsg::Event(entry) => {
+                self.route_event(&entry);
+                false
+            }
             ClientMsg::AddSink(rule) => {
                 if let SinkTarget::DaemonFile(spec) = &rule.target {
                     self.registered_specs.push(spec.clone());
@@ -504,6 +544,7 @@ impl SenderWorker {
                 }
                 ClientMsg::Structured(entry) => self.route_structured(&entry),
                 ClientMsg::Record(entry) => self.route_record(&entry),
+                ClientMsg::Event(entry) => self.route_event(&entry),
                 ClientMsg::AddSink(rule) => {
                     if let SinkTarget::DaemonFile(spec) = &rule.target {
                         self.registered_specs.push(spec.clone());
@@ -713,6 +754,101 @@ impl SenderWorker {
                         let bytes = plain_text_cache.get_or_insert_with(|| {
                             let mut v = Vec::with_capacity(256);
                             format_record_text(entry, false, &mut v);
+                            v
+                        });
+                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn route_event(&mut self, entry: &EventLog) {
+        let prepared = PreparedEvent::from_entry(entry);
+
+        if self.sinks.is_empty() {
+            let mut v = Vec::with_capacity(512);
+            format_event_json(entry, &prepared, &mut v);
+            self.write_to_target(
+                &SinkTarget::DaemonFile(dummy_spec()),
+                DEFAULT_SINK_ID,
+                entry.levelno,
+                &v,
+            );
+            return;
+        }
+
+        let mut json_cache: Option<Vec<u8>> = None;
+        let mut plain_text_cache: Option<Vec<u8>> = None;
+        let mut color_text_cache: Option<Vec<u8>> = None;
+        let mut display_msg_cache: Option<String> = None;
+        let mut scratch = Vec::with_capacity(512);
+        let sink_count = self.sinks.len();
+
+        let lookup = |key: &str| -> Option<String> {
+            if key == entry.raw_pairs_key {
+                return prepared.pairs_json.clone();
+            }
+            if key == entry.raw_payload_key {
+                return prepared.payload_compact.clone();
+            }
+            prepared
+                .fields
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.to_display_string())
+        };
+
+        for i in 0..sink_count {
+            if !self.sinks[i].matches(entry.levelno, &entry.logger_name) {
+                continue;
+            }
+            let format = self.sinks[i].format;
+            let colorize = self.sinks[i].colorize;
+            let sink_id = self.sinks[i].sink_id;
+            let target = self.sinks[i].target.clone();
+
+            match format {
+                FormatStyle::Json => {
+                    let bytes = json_cache.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(512);
+                        format_event_json(entry, &prepared, &mut v);
+                        v
+                    });
+                    self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                }
+                FormatStyle::Text => {
+                    if let Some(tpl) = self.sinks[i].template.as_ref() {
+                        let msg = display_msg_cache
+                            .get_or_insert_with(|| build_event_display_message(entry, &prepared));
+                        scratch.clear();
+                        let ctx = RenderContext {
+                            ts_millis: entry.ts_millis,
+                            levelno: entry.levelno,
+                            levelname: &entry.levelname,
+                            logger_name: &entry.logger_name,
+                            lineno: 0,
+                            pid: entry.pid,
+                            trace_id: &entry.trace_id,
+                            message: msg,
+                            exc_text: entry.exc_text.as_deref(),
+                            extra_lookup: Some(&lookup),
+                        };
+                        tpl.render_into(&ctx, &mut scratch);
+                        let rendered = std::mem::take(&mut scratch);
+                        self.write_to_target(&target, sink_id, entry.levelno, &rendered);
+                        scratch = rendered;
+                    } else if colorize {
+                        let bytes = color_text_cache.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(512);
+                            format_event_text(entry, &prepared, true, &mut v);
+                            v
+                        });
+                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    } else {
+                        let bytes = plain_text_cache.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(512);
+                            format_event_text(entry, &prepared, false, &mut v);
                             v
                         });
                         self.write_to_target(&target, sink_id, entry.levelno, bytes);
@@ -1145,6 +1281,231 @@ pub fn format_record_json(entry: &RecordLog, buf: &mut Vec<u8>) {
     buf.extend_from_slice(b"}\n");
 }
 
+struct PreparedEvent {
+    fields: Vec<(String, FieldValue)>,
+    pairs: Option<Vec<(String, String)>>,
+    pairs_json: Option<String>,
+    payload: Option<ProcessedPayload>,
+    payload_compact: Option<String>,
+}
+
+impl PreparedEvent {
+    fn from_entry(entry: &EventLog) -> Self {
+        let fields = entry
+            .fields
+            .iter()
+            .map(|(k, v)| {
+                if key_matches_redact(k, &entry.redact_keys) {
+                    (k.clone(), FieldValue::Str(entry.redact_mask.clone()))
+                } else {
+                    (k.clone(), v.clone())
+                }
+            })
+            .collect();
+
+        let pairs = entry
+            .raw_pairs
+            .as_deref()
+            .filter(|p| !p.is_empty())
+            .map(|p| redact_raw_pairs(p, &entry.redact_keys, &entry.redact_mask));
+
+        let pairs_json = pairs.as_ref().map(|items| {
+            let mut out = Vec::with_capacity(items.len() * 32);
+            write_pairs_json_object(items, &mut out);
+            String::from_utf8(out).unwrap_or_default()
+        });
+
+        let payload = entry
+            .raw_payload
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|b| {
+                process_raw_payload(
+                    b,
+                    entry.max_payload_bytes,
+                    &entry.redact_keys,
+                    &entry.redact_mask,
+                )
+            });
+
+        let payload_compact = payload.as_ref().map(ProcessedPayload::to_compact_string);
+
+        Self {
+            fields,
+            pairs,
+            pairs_json,
+            payload,
+            payload_compact,
+        }
+    }
+}
+
+fn write_pairs_json_object(items: &[(String, String)], buf: &mut Vec<u8>) {
+    buf.push(b'{');
+    for (idx, (k, v)) in items.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        let _ = serde_json::to_writer(&mut *buf, k);
+        buf.push(b':');
+        let _ = serde_json::to_writer(&mut *buf, v);
+    }
+    buf.push(b'}');
+}
+
+fn build_event_display_message(entry: &EventLog, prepared: &PreparedEvent) -> String {
+    let mut out = if entry.exc_text.is_some() {
+        entry.message.trim_end_matches(['\r', '\n']).to_string()
+    } else {
+        entry.message.clone()
+    };
+    if entry.include_fields_in_text {
+        for (k, v) in &prepared.fields {
+            out.push(' ');
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&v.to_display_string());
+        }
+    }
+    if let Some(pj) = &prepared.pairs_json {
+        if !entry.raw_pairs_key.is_empty() {
+            out.push(' ');
+            out.push_str(&entry.raw_pairs_key);
+            out.push('=');
+            out.push_str(pj);
+        }
+    }
+    if let Some(pc) = &prepared.payload_compact {
+        if !entry.raw_payload_key.is_empty() {
+            out.push(' ');
+            out.push_str(&entry.raw_payload_key);
+            out.push('=');
+            out.push_str(pc);
+        }
+    }
+    out
+}
+
+fn format_event_text(
+    entry: &EventLog,
+    prepared: &PreparedEvent,
+    colorize: bool,
+    buf: &mut Vec<u8>,
+) {
+    let ts = format_ts_human(entry.ts_millis);
+    let display_msg = build_event_display_message(entry, prepared);
+    if colorize {
+        let lc = level_ansi(entry.levelno);
+        let _ = write!(
+            buf,
+            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | ",
+            entry.levelname
+        );
+        if !entry.trace_id.is_empty() {
+            let _ = write!(buf, "\x1b[36mtrace={}\x1b[0m | ", entry.trace_id);
+        }
+        let _ = write!(
+            buf,
+            "\x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{display_msg}\x1b[0m",
+            entry.pid, entry.logger_name
+        );
+    } else {
+        let _ = write!(buf, "{ts} | {:<8} | ", entry.levelname);
+        if !entry.trace_id.is_empty() {
+            let _ = write!(buf, "trace={} | ", entry.trace_id);
+        }
+        let _ = write!(
+            buf,
+            "pid={} | {} - {display_msg}",
+            entry.pid, entry.logger_name
+        );
+    }
+    if let Some(exc) = &entry.exc_text {
+        if !exc.is_empty() {
+            buf.push(b'\n');
+            buf.extend_from_slice(exc.as_bytes());
+        }
+    }
+    if !buf.ends_with(b"\n") {
+        buf.push(b'\n');
+    }
+}
+
+fn format_event_json(entry: &EventLog, prepared: &PreparedEvent, buf: &mut Vec<u8>) {
+    let ts = format_ts_iso(entry.ts_millis);
+    let _ = write!(buf, "{{\"ts\":\"{ts}\",\"level\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.levelname);
+    let _ = write!(buf, ",\"pid\":{}", entry.pid);
+    if !entry.trace_id.is_empty() {
+        buf.extend_from_slice(b",\"trace_id\":");
+        let _ = serde_json::to_writer(&mut *buf, &entry.trace_id);
+    }
+    buf.extend_from_slice(b",\"logger\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.logger_name);
+    buf.extend_from_slice(b",\"msg\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.message);
+
+    for (key, value) in &prepared.fields {
+        buf.push(b',');
+        let _ = serde_json::to_writer(&mut *buf, key);
+        buf.push(b':');
+        match value {
+            FieldValue::Str(s) => {
+                let _ = serde_json::to_writer(&mut *buf, s);
+            }
+            FieldValue::Int(i) => {
+                let _ = write!(buf, "{i}");
+            }
+            FieldValue::Float(f) => {
+                if f.is_finite() {
+                    let _ = serde_json::to_writer(&mut *buf, f);
+                } else {
+                    buf.extend_from_slice(b"null");
+                }
+            }
+            FieldValue::Bool(b) => {
+                buf.extend_from_slice(if *b { b"true" } else { b"false" });
+            }
+            FieldValue::Null => {
+                buf.extend_from_slice(b"null");
+            }
+        }
+    }
+
+    if let Some(items) = &prepared.pairs {
+        if !entry.raw_pairs_key.is_empty() {
+            buf.push(b',');
+            let _ = serde_json::to_writer(&mut *buf, &entry.raw_pairs_key);
+            buf.push(b':');
+            write_pairs_json_object(items, buf);
+        }
+    }
+
+    if let Some(payload) = &prepared.payload {
+        if !entry.raw_payload_key.is_empty() {
+            buf.push(b',');
+            let _ = serde_json::to_writer(&mut *buf, &entry.raw_payload_key);
+            buf.push(b':');
+            match payload {
+                ProcessedPayload::Json(v) => {
+                    let _ = serde_json::to_writer(&mut *buf, v);
+                }
+                ProcessedPayload::Text(s) => {
+                    let _ = serde_json::to_writer(&mut *buf, s);
+                }
+            }
+        }
+    }
+
+    if let Some(exc) = &entry.exc_text {
+        if !exc.is_empty() {
+            buf.extend_from_slice(b",\"exc\":");
+            let _ = serde_json::to_writer(&mut *buf, exc);
+        }
+    }
+    buf.extend_from_slice(b"}\n");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,5 +1586,64 @@ mod tests {
         assert_eq!(sv["retries"], 2);
         assert_eq!(sv["ok"], true);
         assert!(sv["note"].is_null());
+    }
+
+    #[test]
+    fn format_event_redacts_fields_pairs_and_payload_in_json_and_text() {
+        let ev = EventLog {
+            ts_millis: 1_766_000_000_123,
+            levelno: 20,
+            levelname: "INFO".to_string(),
+            logger_name: "asgi.access".to_string(),
+            pid: 99,
+            trace_id: "req-42".to_string(),
+            message: "POST /login 200 1.50ms".to_string(),
+            fields: vec![
+                ("status".to_string(), FieldValue::Int(200)),
+                (
+                    "api_key".to_string(),
+                    FieldValue::Str("secret-k".to_string()),
+                ),
+            ],
+            include_fields_in_text: false,
+            raw_pairs_key: "headers".to_string(),
+            raw_pairs: Some(vec![
+                (b"authorization".to_vec(), b"Bearer xyz".to_vec()),
+                (b"user-agent".to_vec(), b"pytest".to_vec()),
+            ]),
+            raw_payload_key: "body".to_string(),
+            raw_payload: Some(br#"{"user":"alice","password":"p@ss"}"#.to_vec()),
+            max_payload_bytes: 0,
+            redact_keys: vec![
+                "authorization".to_string(),
+                "password".to_string(),
+                "api_key".to_string(),
+            ],
+            redact_mask: "******".to_string(),
+            exc_text: None,
+        };
+        let prep = PreparedEvent::from_entry(&ev);
+
+        let mut jbuf = Vec::new();
+        format_event_json(&ev, &prep, &mut jbuf);
+        let jv: serde_json::Value = serde_json::from_slice(&jbuf).unwrap();
+        assert_eq!(jv["status"], 200);
+        assert_eq!(jv["api_key"], "******");
+        assert_eq!(jv["headers"]["authorization"], "******");
+        assert_eq!(jv["headers"]["user-agent"], "pytest");
+        assert_eq!(jv["body"]["user"], "alice");
+        assert_eq!(jv["body"]["password"], "******");
+
+        let mut tbuf = Vec::new();
+        format_event_text(&ev, &prep, false, &mut tbuf);
+        let ts = String::from_utf8(tbuf).unwrap();
+        assert!(ts.contains("POST /login 200 1.50ms"));
+        assert!(!ts.contains("Bearer xyz"));
+        assert!(!ts.contains("p@ss"));
+        assert!(ts.contains("headers={\"authorization\":\"******\",\"user-agent\":\"pytest\"}"));
+        assert!(
+            ts.contains("body={\"password\":\"******\",\"user\":\"alice\"}")
+                || ts.contains("body={\"user\":\"alice\",\"password\":\"******\"}")
+        );
     }
 }

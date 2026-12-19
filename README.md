@@ -240,6 +240,10 @@ fast_logd.install_loguru_sink("127.0.0.1:19527")
 logger.info("routed through fast-logd with zero file lock contention")
 ```
 
+### FastAPI / ASGI Extension (`fast-logd-asgi`)
+
+For zero-double-read HTTP access & audit logging in FastAPI / Starlette / Litestar (with off-GIL sensitive header & JSON body redaction via `LogClient.emit_event`), see the companion package **[fast-logd-asgi](https://github.com/Ngone6325/fast-logd-asgi)**.
+
 ### Runtime Metrics
 
 Expose `fast_logd.stats()` to Prometheus or health checks:
