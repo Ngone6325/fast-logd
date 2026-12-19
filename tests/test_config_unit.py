@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import sys
 import types
 from pathlib import Path
@@ -188,3 +190,45 @@ logging:
         assert fast_logd.FastLogger._fast_clean_traceback is False
     finally:
         fast_logd.close(1000)
+
+
+def test_close_restores_stdlib_logging_globals_and_logger_class(tmp_path: Path) -> None:
+    orig_flags = (
+        logging.logThreads,
+        logging.logProcesses,
+        logging.logMultiprocessing,
+    )
+    orig_cls = logging.getLoggerClass()
+
+    # Calling configure() twice before close() must preserve the original snapshot.
+    fast_logd.configure(console=True, disable_logging_overhead=True, enable_fast_logger=True)
+    assert (logging.logThreads, logging.logProcesses, logging.logMultiprocessing) == (
+        False,
+        False,
+        False,
+    )
+    assert logging.getLoggerClass() is fast_logd.FastLogger
+
+    fast_logd.configure(console=True, disable_logging_overhead=True, enable_fast_logger=True)
+    fast_logd.close(1000)
+
+    assert (logging.logThreads, logging.logProcesses, logging.logMultiprocessing) == orig_flags
+    assert logging.getLoggerClass() is orig_cls
+
+    # Stdlib FileHandler with `%(process)d` must format cleanly after close().
+    log_path = tmp_path / "after_close.log"
+    lg = logging.getLogger("after.close.test")
+    lg.handlers.clear()
+    lg.propagate = False
+    lg.setLevel(logging.INFO)
+    fh = logging.FileHandler(log_path, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("pid=%(process)d %(message)s"))
+    lg.addHandler(fh)
+    try:
+        lg.info("ok-after-close")
+        fh.flush()
+    finally:
+        lg.removeHandler(fh)
+        fh.close()
+
+    assert f"pid={os.getpid()} ok-after-close" in log_path.read_text(encoding="utf-8")

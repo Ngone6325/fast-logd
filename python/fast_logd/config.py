@@ -28,6 +28,8 @@ _GLOBAL_CLIENT: Optional[LogClient] = None
 _ACTIVE_INTERCEPT_HANDLER: Optional["InterceptHandler"] = None
 _ACTIVE_SINK_META: list[tuple[int, set[str]]] = []
 _ACTIVE_FAST_LOGGER_ENABLED: bool = False
+_SAVED_LOGGING_OVERHEAD: Optional[tuple[bool, bool, bool]] = None
+_SAVED_LOGGER_CLASS: Optional[type[logging.Logger]] = None
 _ATEXIT_REGISTERED: bool = False
 
 TRACE_ID: ContextVar[str] = ContextVar("fast_logd_trace_id", default="")
@@ -628,16 +630,28 @@ def _activate_client(
     disable_logging_overhead: bool,
     register_atexit: bool,
 ) -> None:
-    global _GLOBAL_CLIENT, _ACTIVE_INTERCEPT_HANDLER, _ACTIVE_SINK_META, _ACTIVE_FAST_LOGGER_ENABLED
+    global _GLOBAL_CLIENT, _ACTIVE_INTERCEPT_HANDLER, _ACTIVE_SINK_META
+    global _ACTIVE_FAST_LOGGER_ENABLED, _SAVED_LOGGING_OVERHEAD, _SAVED_LOGGER_CLASS
 
     prev = _GLOBAL_CLIENT
     if prev is not None and prev is not client:
         prev.close(1000)
 
     if disable_logging_overhead:
+        if _SAVED_LOGGING_OVERHEAD is None:
+            _SAVED_LOGGING_OVERHEAD = (
+                logging.logThreads,
+                logging.logProcesses,
+                logging.logMultiprocessing,
+            )
         logging.logThreads = False
         logging.logProcesses = False
         logging.logMultiprocessing = False
+    elif _SAVED_LOGGING_OVERHEAD is not None:
+        logging.logThreads, logging.logProcesses, logging.logMultiprocessing = (
+            _SAVED_LOGGING_OVERHEAD
+        )
+        _SAVED_LOGGING_OVERHEAD = None
 
     resolved_ctx_var = trace_id_var
     if resolved_ctx_var is None and trace_id_getter is None:
@@ -663,6 +677,9 @@ def _activate_client(
     _ACTIVE_FAST_LOGGER_ENABLED = enable_fast_logger
 
     if enable_fast_logger:
+        if _SAVED_LOGGER_CLASS is None:
+            cur_cls = logging.getLoggerClass()
+            _SAVED_LOGGER_CLASS = logging.Logger if cur_cls is FastLogger else cur_cls
         FastLogger._fast_client = client
         FastLogger._fast_emit = client.emit_fast
         FastLogger._fast_min_level = client.min_level() or logging.INFO
@@ -673,6 +690,9 @@ def _activate_client(
     else:
         FastLogger._fast_client = None
         FastLogger._fast_emit = None
+        if _SAVED_LOGGER_CLASS is not None:
+            logging.setLoggerClass(_SAVED_LOGGER_CLASS)
+            _SAVED_LOGGER_CLASS = None
 
     if register_atexit:
         _ensure_atexit()
@@ -1165,14 +1185,27 @@ def flush(timeout_ms: int = 2000) -> bool:
 
 
 def close(timeout_ms: int = 2000) -> bool:
-    """Flush and cleanly shut down the active global client."""
+    """Flush and cleanly shut down the active global client, restoring stdlib logging globals."""
     global _GLOBAL_CLIENT, _ACTIVE_INTERCEPT_HANDLER, _ACTIVE_SINK_META
+    global _ACTIVE_FAST_LOGGER_ENABLED, _SAVED_LOGGING_OVERHEAD, _SAVED_LOGGER_CLASS
     client = _GLOBAL_CLIENT
     _GLOBAL_CLIENT = None
     _ACTIVE_INTERCEPT_HANDLER = None
     _ACTIVE_SINK_META = []
+    _ACTIVE_FAST_LOGGER_ENABLED = False
     FastLogger._fast_client = None
     FastLogger._fast_emit = None
+    FastLogger._fast_min_level = 0
+    FastLogger._fast_has_ctx_var = False
+    FastLogger._fast_trace_getter = None
+    if _SAVED_LOGGING_OVERHEAD is not None:
+        logging.logThreads, logging.logProcesses, logging.logMultiprocessing = (
+            _SAVED_LOGGING_OVERHEAD
+        )
+        _SAVED_LOGGING_OVERHEAD = None
+    if _SAVED_LOGGER_CLASS is not None:
+        logging.setLoggerClass(_SAVED_LOGGER_CLASS)
+        _SAVED_LOGGER_CLASS = None
     return client.close(timeout_ms) if client is not None else True
 
 
