@@ -1140,3 +1140,86 @@ pub fn format_record_json(entry: &RecordLog, buf: &mut Vec<u8>) {
     }
     buf.extend_from_slice(b"}\n");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_record_text_handles_trace_lineno_colorize_and_exception() {
+        let entry = RecordLog {
+            ts_millis: 1_766_000_000_123,
+            levelno: 40,
+            levelname: "ERROR".to_string(),
+            logger_name: "app.api".to_string(),
+            lineno: 0,
+            pid: 777,
+            trace_id: "tx-abc".to_string(),
+            message: "boom\r\n".to_string(),
+            exc_text: Some("ValueError: bad".to_string()),
+        };
+
+        let mut plain = Vec::new();
+        format_record_text(&entry, false, &mut plain);
+        let plain_s = String::from_utf8(plain).unwrap();
+        assert!(plain_s
+            .contains("| ERROR    | trace=tx-abc | pid=777 | app.api - boom\nValueError: bad\n"));
+        assert!(!plain_s.contains("app.api:0"));
+        assert!(!plain_s.contains("\x1b["));
+
+        let mut colored = Vec::new();
+        format_record_text(&entry, true, &mut colored);
+        let colored_s = String::from_utf8(colored).unwrap();
+        assert!(colored_s.contains("\x1b[31m"));
+        assert!(colored_s.contains("trace=tx-abc"));
+    }
+
+    #[test]
+    fn format_record_and_structured_json_produce_valid_jsonl() {
+        let rec = RecordLog {
+            ts_millis: 1_766_000_000_000,
+            levelno: 20,
+            levelname: "INFO".to_string(),
+            logger_name: "svc.core".to_string(),
+            lineno: 55,
+            pid: 12,
+            trace_id: String::new(),
+            message: "hello \"json\"".to_string(),
+            exc_text: None,
+        };
+        let mut rbuf = Vec::new();
+        format_record_json(&rec, &mut rbuf);
+        let rv: serde_json::Value = serde_json::from_slice(&rbuf).unwrap();
+        assert_eq!(rv["level"], "INFO");
+        assert_eq!(rv["logger"], "svc.core");
+        assert_eq!(rv["line"], 55);
+        assert_eq!(rv["msg"], "hello \"json\"");
+        assert!(rv.get("trace_id").is_none());
+
+        let st = StructuredLog {
+            ts_millis: 1_766_000_000_000,
+            levelno: 20,
+            level: "INFO".to_string(),
+            logger_name: "svc.pay".to_string(),
+            pid: 12,
+            trace_id: "tr-1".to_string(),
+            message: "paid".to_string(),
+            fields: vec![
+                ("amount".to_string(), FieldValue::Float(19.99)),
+                ("nan_val".to_string(), FieldValue::Float(f64::NAN)),
+                ("retries".to_string(), FieldValue::Int(2)),
+                ("ok".to_string(), FieldValue::Bool(true)),
+                ("note".to_string(), FieldValue::Null),
+            ],
+        };
+        let mut sbuf = Vec::new();
+        format_structured_json(&st, &mut sbuf);
+        let sv: serde_json::Value = serde_json::from_slice(&sbuf).unwrap();
+        assert_eq!(sv["trace_id"], "tr-1");
+        assert_eq!(sv["amount"], 19.99);
+        assert!(sv["nan_val"].is_null());
+        assert_eq!(sv["retries"], 2);
+        assert_eq!(sv["ok"], true);
+        assert!(sv["note"].is_null());
+    }
+}

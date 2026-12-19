@@ -275,4 +275,74 @@ mod tests {
         mgr.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn deduplicates_equivalent_paths_and_supports_multiple_allowed_dirs() {
+        let base =
+            std::env::temp_dir().join(format!("fast_logd_dedup_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let dir_c = base.join("c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        let mgr = SinkManager::new(
+            WriterConfig {
+                path: dir_a.join("default.log"),
+                ..WriterConfig::default()
+            },
+            64,
+            vec![dir_a.clone(), dir_b.clone()],
+        )
+        .unwrap();
+
+        let base_spec = RegisterSinkSpec {
+            sink_id: 1,
+            path: dir_a.join("shared.log").to_string_lossy().to_string(),
+            max_file_size: 0,
+            rotate_daily: false,
+            rotate_at: None,
+            max_backups: 3,
+            retention_days: 0,
+            backup_naming: "date".to_string(),
+            compression: String::new(),
+        };
+        assert!(mgr.get_or_create_sink(&base_spec).is_ok());
+
+        // Same file via `nested/../shared.log` must reuse the exact same writer.
+        let alias_spec = RegisterSinkSpec {
+            sink_id: 2,
+            path: dir_a
+                .join("nested/../shared.log")
+                .to_string_lossy()
+                .to_string(),
+            ..base_spec.clone()
+        };
+        assert!(mgr.get_or_create_sink(&alias_spec).is_ok());
+
+        // Second allowed dir succeeds; third unlisted dir is rejected.
+        let dir_b_spec = RegisterSinkSpec {
+            sink_id: 3,
+            path: dir_b.join("other.log").to_string_lossy().to_string(),
+            ..base_spec.clone()
+        };
+        assert!(mgr.get_or_create_sink(&dir_b_spec).is_ok());
+
+        let dir_c_spec = RegisterSinkSpec {
+            sink_id: 4,
+            path: dir_c.join("denied.log").to_string_lossy().to_string(),
+            ..base_spec
+        };
+        assert_eq!(
+            mgr.get_or_create_sink(&dir_c_spec).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let stats = mgr.shutdown_all();
+        // default.log + shared.log (deduplicated!) + other.log = 3 sinks
+        assert_eq!(stats.sink_count, 3);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

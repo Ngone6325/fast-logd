@@ -538,4 +538,117 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn parse_helpers_and_rotation_period_cutoff() {
+        assert_eq!(BackupNaming::parse("number"), BackupNaming::Number);
+        assert_eq!(BackupNaming::parse("NUM"), BackupNaming::Number);
+        assert_eq!(BackupNaming::parse("index"), BackupNaming::Number);
+        assert_eq!(BackupNaming::parse("date"), BackupNaming::Date);
+        assert_eq!(BackupNaming::parse("other"), BackupNaming::Date);
+
+        assert_eq!(
+            parse_rotate_time(Some("04:30")),
+            NaiveTime::from_hms_opt(4, 30, 0)
+        );
+        assert_eq!(
+            parse_rotate_time(Some("23:59:59")),
+            NaiveTime::from_hms_opt(23, 59, 59)
+        );
+        assert_eq!(parse_rotate_time(Some("99:99")), None);
+        assert_eq!(parse_rotate_time(None), None);
+
+        use chrono::TimeZone;
+        let cutoff = NaiveTime::from_hms_opt(4, 0, 0);
+        let before = Local
+            .with_ymd_and_hms(2026, 12, 19, 3, 59, 59)
+            .single()
+            .unwrap();
+        let after = Local
+            .with_ymd_and_hms(2026, 12, 19, 4, 0, 0)
+            .single()
+            .unwrap();
+        assert_eq!(
+            rotation_period_key(before, cutoff),
+            NaiveDate::from_ymd_opt(2026, 12, 18).unwrap()
+        );
+        assert_eq!(
+            rotation_period_key(after, cutoff),
+            NaiveDate::from_ymd_opt(2026, 12, 19).unwrap()
+        );
+    }
+
+    #[test]
+    fn next_date_backup_path_avoids_plain_and_compressed_collisions() {
+        use chrono::TimeZone;
+        let dir =
+            std::env::temp_dir().join(format!("fast_logd_datepath_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let base = dir.join("app.log");
+        let ts = Local
+            .with_ymd_and_hms(2026, 12, 19, 10, 20, 30)
+            .single()
+            .unwrap();
+
+        let p1 = next_date_backup_path(&base, ts, true, CompressionKind::Gzip);
+        assert_eq!(p1.file_name().unwrap(), "app.2026-12-19.log");
+        // Simulate already-compressed backup for that date.
+        fs::write(dir.join("app.2026-12-19.log.gz"), b"gz").unwrap();
+
+        let p2 = next_date_backup_path(&base, ts, true, CompressionKind::Gzip);
+        assert_eq!(p2.file_name().unwrap(), "app.2026-12-19_102030.log");
+        fs::write(&p2, b"plain").unwrap();
+
+        let p3 = next_date_backup_path(&base, ts, true, CompressionKind::Gzip);
+        assert_eq!(p3.file_name().unwrap(), "app.2026-12-19_102030.1.log");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbered_rotation_with_zero_backups_truncates_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("fast_logd_zero_bak_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let log_path = dir.join("ephemeral.log");
+
+        let (tx, rx) = crossbeam_channel::bounded(32);
+        let stats = Arc::new(WriterStats::default());
+        let handle = spawn_writer(
+            WriterConfig {
+                path: log_path.clone(),
+                max_file_size: 25,
+                rotate_daily: false,
+                rotate_at: None,
+                max_backups: 0,
+                retention_days: 0,
+                backup_naming: BackupNaming::Number,
+                compression: CompressionKind::None,
+                flush_bytes: 1024,
+                flush_interval: Duration::from_millis(20),
+            },
+            rx,
+            None,
+            Arc::clone(&stats),
+        )
+        .unwrap();
+
+        tx.send(WriterMsg::Batch(b"first-batch-20bytes\n".to_vec()))
+            .unwrap();
+        tx.send(WriterMsg::Batch(b"second-batch-20byte\n".to_vec()))
+            .unwrap();
+        tx.send(WriterMsg::Shutdown).unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(stats.rotations.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap(),
+            "second-batch-20byte\n"
+        );
+        assert!(!backup_path(&log_path, 1).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

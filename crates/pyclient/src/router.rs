@@ -189,4 +189,54 @@ mod tests {
         assert!(!rule.matches(20, "uvicorn.access"));
         assert!(rule.matches(20, "uvicorn.error"));
     }
+
+    #[test]
+    fn parse_level_name_covers_aliases_and_numeric_values() {
+        assert_eq!(parse_level_name("trace"), 5);
+        assert_eq!(parse_level_name("DEBUG"), 10);
+        assert_eq!(parse_level_name("info"), 20);
+        assert_eq!(parse_level_name("SUCCESS"), 25);
+        assert_eq!(parse_level_name("warn"), 30);
+        assert_eq!(parse_level_name("WARNING"), 30);
+        assert_eq!(parse_level_name("ERROR"), 40);
+        assert_eq!(parse_level_name("fatal"), 50);
+        assert_eq!(parse_level_name("CRITICAL"), 50);
+        assert_eq!(parse_level_name("35"), 35);
+        assert_eq!(parse_level_name("unknown"), 20);
+    }
+
+    #[test]
+    fn filter_index_combines_min_level_and_per_sink_exclusions() {
+        let index = FilterIndex::default();
+        // Before any sink is registered, everything passes.
+        assert!(index.accepts_any(10, "any.logger"));
+
+        index.add_rule(SinkRule::new(
+            1,
+            SinkTarget::Stdout,
+            20,
+            vec!["sqlalchemy.engine".to_string()],
+            FormatStyle::Text,
+            false,
+            None,
+        ));
+        index.add_rule(SinkRule::new(
+            2,
+            SinkTarget::Stderr,
+            40,
+            vec![],
+            FormatStyle::Text,
+            false,
+            None,
+        ));
+
+        assert_eq!(index.min_level(), 20);
+        assert!(!index.accepts_any(10, "app.orders"));
+        assert!(index.accepts_any(20, "app.orders"));
+        // Excluded by INFO sink, below ERROR sink -> rejected.
+        assert!(!index.accepts_any(20, "sqlalchemy.engine.Engine"));
+        // Accepted by ERROR sink -> passes!
+        assert!(index.accepts_any(40, "sqlalchemy.engine.Engine"));
+        assert_eq!(index.snapshot_rules().len(), 2);
+    }
 }

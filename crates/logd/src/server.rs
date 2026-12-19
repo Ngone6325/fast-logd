@@ -317,4 +317,68 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn default_sink_works_and_bad_client_does_not_affect_healthy_client() {
+        let dir =
+            std::env::temp_dir().join(format!("fast_logd_resilience_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let default_path = dir.join("default.log");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let manager = Arc::new(
+            SinkManager::new(
+                WriterConfig {
+                    path: default_path.clone(),
+                    max_file_size: 0,
+                    rotate_daily: false,
+                    rotate_at: None,
+                    max_backups: 3,
+                    retention_days: 0,
+                    backup_naming: crate::writer::BackupNaming::Date,
+                    compression: crate::compress::CompressionKind::None,
+                    flush_bytes: 1024,
+                    flush_interval: Duration::from_millis(20),
+                },
+                128,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(run_server(listener, Arc::clone(&manager), shutdown_rx));
+
+        // 1. Misbehaving client sends an invalid frame type and disconnects.
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut bad = StdTcpStream::connect(addr).unwrap();
+            let _ = bad.write_all(&[0xEE, 0, 0, 0, 0]);
+        })
+        .join()
+        .unwrap();
+
+        // 2. Healthy client sends directly to DEFAULT_SINK_ID without registering any sink.
+        std::thread::spawn(move || {
+            let mut ok_conn = StdTcpStream::connect(addr).unwrap();
+            write_batch_frame(&mut ok_conn, DEFAULT_SINK_ID, b"default-sink-line\n").unwrap();
+            write_frame(&mut ok_conn, FRAME_SYNC_REQ, &[]).unwrap();
+            let (ft, _) = read_frame(&mut ok_conn).unwrap().unwrap();
+            assert_eq!(ft, FRAME_SYNC_ACK);
+        })
+        .join()
+        .unwrap();
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap().unwrap();
+        manager.shutdown_all();
+
+        assert_eq!(
+            fs::read_to_string(&default_path).unwrap(),
+            "default-sink-line\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

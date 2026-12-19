@@ -248,11 +248,69 @@ mod tests {
             decode_header([FRAME_BATCH, 0, 0, 0, 1]).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        // Control frames must have zero-length payloads.
+        assert_eq!(
+            decode_header([FRAME_SYNC_REQ, 0, 0, 0, 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            decode_header([FRAME_SYNC_ACK, 0, 0, 0, 4])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Oversized frame header is rejected.
+        let too_big = ((MAX_FRAME_LEN + 1) as u32).to_be_bytes();
+        assert_eq!(
+            decode_header([FRAME_BATCH, too_big[0], too_big[1], too_big[2], too_big[3]])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         assert_eq!(
             encode_header(FRAME_BATCH, MAX_FRAME_LEN + 1)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn read_frame_detects_truncated_header_and_payload() {
+        let mut mid_header = Cursor::new(vec![FRAME_BATCH, 0x00, 0x00]);
+        assert_eq!(
+            read_frame(&mut mid_header).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let mut mid_payload = Cursor::new(vec![FRAME_BATCH, 0, 0, 0, 10, 0, 1, b'h', b'i']);
+        assert_eq!(
+            read_frame(&mut mid_payload).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn register_sink_spec_defaults_and_empty_batch() {
+        let spec: RegisterSinkSpec =
+            serde_json::from_str(r#"{"sink_id":3,"path":"logs/a.log"}"#).unwrap();
+        assert_eq!(spec.sink_id, 3);
+        assert_eq!(spec.path, "logs/a.log");
+        assert_eq!(spec.max_file_size, 0);
+        assert!(!spec.rotate_daily);
+        assert!(spec.rotate_at.is_none());
+        assert_eq!(spec.max_backups, 7);
+        assert_eq!(spec.retention_days, 0);
+        assert_eq!(spec.backup_naming, "date");
+        assert_eq!(spec.compression, "");
+
+        let mut buf = Vec::new();
+        write_batch_frame(&mut buf, 5, &[]).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let (ft, payload) = read_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(ft, FRAME_BATCH);
+        assert_eq!(payload, 5u16.to_be_bytes());
     }
 }

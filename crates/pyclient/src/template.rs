@@ -507,4 +507,69 @@ mod tests {
         assert!(color_str.contains("\x1b[36m"));
         assert!(color_str.contains("\x1b[0m"));
     }
+
+    #[test]
+    fn loguru_time_to_chrono_converts_tokens_and_preserves_strftime() {
+        assert_eq!(
+            loguru_time_to_chrono("YYYY-MM-DD HH:mm:ss.SSS"),
+            "%Y-%m-%d %H:%M:%S.%3f"
+        );
+        assert_eq!(
+            loguru_time_to_chrono("YY/MM/DD HH:mm:ss.SSSSSS ZZ Z"),
+            "%y/%m/%d %H:%M:%S.%6f %z %:z"
+        );
+        assert_eq!(loguru_time_to_chrono("%Y-%m-%d %H:%M"), "%Y-%m-%d %H:%M");
+    }
+
+    #[test]
+    fn renders_alignment_escapes_extra_fields_and_trace_aliases() {
+        let fmt =
+            "{{literal}} \\<tag> | {level.no:>3} | {level:^7} | {uid} | {extra[user]} | {msg}";
+        let tpl = CompiledTemplate::compile(fmt, false);
+        let lookup = |k: &str| match k {
+            "user" => Some("alice".to_string()),
+            _ => None,
+        };
+        let ctx = RenderContext {
+            ts_millis: 1_766_000_000_000,
+            levelno: 20,
+            levelname: "INFO",
+            logger_name: "app",
+            lineno: 12,
+            pid: 42,
+            trace_id: "tr-9",
+            message: "ok",
+            exc_text: None,
+            extra_lookup: Some(&lookup),
+        };
+        let mut out = Vec::new();
+        tpl.render_into(&ctx, &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(s, "{literal} <tag> |  20 |  INFO   | tr-9 | alice | ok\n");
+    }
+
+    #[test]
+    fn omits_colon_zero_and_trims_trailing_newline_before_exception() {
+        let fmt = "{name}:{line} - {message}";
+        let tpl = CompiledTemplate::compile(fmt, false);
+        let ctx = RenderContext {
+            ts_millis: 1_766_000_000_000,
+            levelno: 40,
+            levelname: "ERROR",
+            logger_name: "uvicorn.error",
+            lineno: 0,
+            pid: 100,
+            trace_id: "",
+            message: "Exception in ASGI application\n",
+            exc_text: Some("Traceback (most recent call last):\nValueError: boom"),
+            extra_lookup: None,
+        };
+        let mut out = Vec::new();
+        tpl.render_into(&ctx, &mut out);
+        let s = String::from_utf8(out).unwrap();
+        assert_eq!(
+            s,
+            "uvicorn.error - Exception in ASGI application\nTraceback (most recent call last):\nValueError: boom\n"
+        );
+    }
 }

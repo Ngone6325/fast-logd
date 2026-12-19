@@ -388,5 +388,75 @@ mod tests {
             "app",
             Some("log")
         ));
+        assert!(!is_backup_for(
+            "app.custom.log",
+            "app.log",
+            "app",
+            Some("log")
+        ));
+    }
+
+    #[test]
+    fn compression_kind_parse_and_none_noop() {
+        assert_eq!(CompressionKind::parse("GZ"), CompressionKind::Gzip);
+        assert_eq!(CompressionKind::parse(" gzip "), CompressionKind::Gzip);
+        assert_eq!(CompressionKind::parse("zip"), CompressionKind::Zip);
+        assert_eq!(CompressionKind::parse("ZST"), CompressionKind::Zstd);
+        assert_eq!(CompressionKind::parse("zstd"), CompressionKind::Zstd);
+        assert_eq!(CompressionKind::parse(""), CompressionKind::None);
+        assert_eq!(CompressionKind::parse("unknown"), CompressionKind::None);
+
+        assert_eq!(CompressionKind::None.extension(), None);
+        assert_eq!(CompressionKind::Gzip.extension(), Some("gz"));
+        assert_eq!(CompressionKind::Zip.extension(), Some("zip"));
+        assert_eq!(CompressionKind::Zstd.extension(), Some("zst"));
+
+        let dir = std::env::temp_dir().join(format!("fast_logd_none_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("raw.log");
+        fs::write(&src, "plain").unwrap();
+        let out = compress_file(&src, CompressionKind::None).unwrap();
+        assert_eq!(out, src);
+        assert!(src.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_backups_keeps_newest_and_never_touches_active_tmp_or_sibling() {
+        let dir = std::env::temp_dir().join(format!("fast_logd_prune_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let active = dir.join("app.log");
+        let tmp = dir.join("app.2026-12-18.log.gz.tmp");
+        let sibling = dir.join("app_error.2026-12-18.log.gz");
+        fs::write(&active, "active").unwrap();
+        fs::write(&tmp, "in-progress").unwrap();
+        fs::write(&sibling, "sibling").unwrap();
+
+        for name in [
+            "app.2026-12-15.log.gz",
+            "app.2026-12-16.log.gz",
+            "app.2026-12-17.log.gz",
+            "app.2026-12-18.log.gz",
+        ] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+
+        prune_backups(&active, 2, 0).unwrap();
+
+        assert!(active.exists());
+        assert!(tmp.exists());
+        assert!(sibling.exists());
+        let remaining: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("app.2026-") && n.ends_with(".gz"))
+            .collect();
+        assert_eq!(remaining.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

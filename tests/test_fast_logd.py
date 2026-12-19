@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import gzip
 import inspect
 import json
 import logging
 import multiprocessing
+import os
 import subprocess
 import sys
 import time
 import types
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -331,3 +334,252 @@ def test_daemon_allowed_dir_blocks_escape(daemon: DaemonHandle, tmp_path: Path) 
         assert not escaped.exists()
     finally:
         client.close(1000)
+
+
+def test_daemon_restart_auto_reconnect_and_sink_reregistration(tmp_path: Path) -> None:
+    from conftest import _find_daemon_binary, _free_port, _wait_tcp
+
+    binary = _find_daemon_binary()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    app_log = log_dir / "reconnect.log"
+    addr = f"127.0.0.1:{_free_port()}"
+
+    def start_daemon() -> subprocess.Popen[bytes]:
+        p = subprocess.Popen(
+            [
+                str(binary),
+                "--bind",
+                addr,
+                "--output",
+                str(log_dir / "default.log"),
+                "--allowed-dir",
+                str(log_dir),
+                "--flush-ms",
+                "10",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_tcp(addr)
+        return p
+
+    proc1 = start_daemon()
+    proc2: subprocess.Popen[bytes] | None = None
+    try:
+        client = fast_logd.configure(
+            addr=addr, console=False, file=app_log, level="INFO", flush_ms=10
+        )
+        lg = logging.getLogger("reconnect.test")
+        lg.info("before-restart")
+        assert client.flush(3000)
+        assert "before-restart" in app_log.read_text(encoding="utf-8")
+
+        # Hard-stop daemon and restart a fresh daemon process on the same port.
+        proc1.terminate()
+        proc1.wait(timeout=5)
+        proc2 = start_daemon()
+
+        # Client must detect broken pipe, reconnect, re-register sink, and persist new logs.
+        for i in range(5):
+            lg.info("after-restart-%d", i)
+            if client.flush(2000):
+                break
+            time.sleep(0.05)
+
+        lg.info("after-restart-final")
+        assert client.flush(3000)
+
+        text = app_log.read_text(encoding="utf-8")
+        assert "before-restart" in text
+        assert "after-restart-final" in text
+        assert client.stats()["reconnects"] >= 1
+    finally:
+        fast_logd.close(2000)
+        for p in (proc1, proc2):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+def test_error_fallback_to_stderr_when_daemon_unreachable(tmp_path: Path) -> None:
+    log_file = tmp_path / "unreachable.log"
+    code = f"""
+import logging
+import fast_logd
+
+client = fast_logd.configure(
+    addr="127.0.0.1:1",
+    console=False,
+    file=r"{log_file}",
+    level="INFO",
+    flush_ms=10,
+    fallback_stderr_on_error=True,
+)
+lg = logging.getLogger("fallback.test")
+lg.info("info-should-not-hit-stderr")
+lg.error("critical-error-preserved")
+client.flush(1000)
+st = client.stats()
+assert st["stderr_fallbacks"] >= 1, st
+client.close(1000)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "critical-error-preserved" in proc.stderr
+    assert "info-should-not-hit-stderr" not in proc.stderr
+
+
+def test_zip_zstd_compression_and_numbered_rotation(daemon: DaemonHandle) -> None:
+    zip_log = daemon.log_dir / "zipped.log"
+    zst_log = daemon.log_dir / "zstded.log"
+
+    fast_logd.configure(addr=daemon.addr, console=False, batch_bytes=256)
+    fast_logd.add_file(
+        zip_log,
+        level="INFO",
+        rotation="512 B",
+        retention="2 files",
+        compression="zip",
+        backup_naming="number",
+    )
+    fast_logd.add_file(
+        zst_log,
+        level="INFO",
+        rotation="512 B",
+        retention="2 files",
+        compression="zst",
+        backup_naming="date",
+    )
+
+    lg = logging.getLogger("comp.multi")
+    for batch in range(6):
+        for i in range(6):
+            lg.info("comp-batch-%02d-%02d %s", batch, i, "Z" * 40)
+        assert fast_logd.flush(3000)
+
+    deadline = time.monotonic() + 5.0
+    zip_backups: list[Path] = []
+    zst_backups: list[Path] = []
+    while time.monotonic() < deadline:
+        zip_backups = sorted(daemon.log_dir.glob("zipped.log.*.zip"))
+        zst_backups = sorted(daemon.log_dir.glob("zstded.*.log.zst"))
+        if zip_backups and zst_backups:
+            break
+        time.sleep(0.05)
+
+    assert zip_log.exists() and zst_log.exists()
+    assert 1 <= len(zip_backups) <= 2
+    assert 1 <= len(zst_backups) <= 2
+
+    with zipfile.ZipFile(zip_backups[0], "r") as zf:
+        names = zf.namelist()
+        assert len(names) == 1
+        assert "comp-batch-" in zf.read(names[0]).decode("utf-8")
+    assert zst_backups[0].stat().st_size > 0
+
+
+def test_fast_logger_levels_kwargs_fallback_and_client_context_manager(
+    daemon: DaemonHandle,
+) -> None:
+    log_file = daemon.log_dir / "levels.log"
+    fast_logd.configure(addr=daemon.addr, console=False, file=log_file, level="DEBUG")
+
+    lg = logging.getLogger("levels.edge")
+    lg.setLevel(logging.WARNING)
+    lg.info("suppressed-by-logger-level")
+    lg.warning("warning-passes")
+    lg.critical("critical-passes")
+    lg.log(35, "custom-level-35")
+    # Passing `extra=` triggers stdlib `_log()` -> `InterceptHandler` fallback seamlessly.
+    lg.error("fallback-with-extra", extra={"custom_field": 123})
+
+    lg.disabled = True
+    lg.error("suppressed-when-disabled")
+    lg.disabled = False
+
+    assert fast_logd.flush(3000)
+    text = log_file.read_text(encoding="utf-8")
+    assert "suppressed-by-logger-level" not in text
+    assert "suppressed-when-disabled" not in text
+    assert "warning-passes" in text
+    assert "critical-passes" in text
+    assert "custom-level-35" in text
+    assert "fallback-with-extra" in text
+
+    # Standalone `LogClient` context manager + `make_loguru_sink` + `send_raw`.
+    raw_log = daemon.log_dir / "raw.log"
+    with fast_logd.create_client(addr=daemon.addr, register_atexit=False) as client:
+        sid = client.add_file_sink(raw_log.as_posix(), level="INFO")
+        sink_fn = fast_logd.make_loguru_sink(client, sink_id=sid)
+        sink_fn("raw-line-via-loguru-wrapper")
+        client.critical("structured-critical", code=500, logger="svc.raw")
+        assert client.flush(3000)
+
+    raw_text = raw_log.read_text(encoding="utf-8")
+    assert "raw-line-via-loguru-wrapper" in raw_text
+    assert "structured-critical" in raw_text
+    assert "code=500" in raw_text
+
+
+def test_asyncio_concurrent_tasks_trace_id_integrity(daemon: DaemonHandle) -> None:
+    log_file = daemon.log_dir / "async_trace.log"
+    fast_logd.configure(addr=daemon.addr, console=False, file=log_file, level="INFO")
+    lg = logging.getLogger("async.worker")
+
+    async def task(idx: int) -> None:
+        tid = f"async-req-{idx:02d}"
+        with fast_logd.trace_context(tid):
+            lg.info("start=%02d", idx)
+            await asyncio.sleep(0.005 * (idx % 4))
+            lg.info("done=%02d", idx)
+
+    async def main() -> None:
+        await asyncio.gather(*(task(i) for i in range(16)))
+
+    asyncio.run(main())
+    assert fast_logd.flush(3000)
+
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 32
+    for idx in range(16):
+        tid = f"trace=async-req-{idx:02d}"
+        assert any(tid in line and f"start={idx:02d}" in line for line in lines)
+        assert any(tid in line and f"done={idx:02d}" in line for line in lines)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork() only")
+def test_posix_fork_auto_recovers_background_sender(daemon: DaemonHandle) -> None:
+    fork_log = daemon.log_dir / "forked.log"
+    client = fast_logd.configure(addr=daemon.addr, console=False, file=fork_log, level="INFO")
+    lg = logging.getLogger("fork.test")
+    lg.info("before-fork-parent")
+    assert client.flush(3000)
+
+    pid = os.fork()  # type: ignore[attr-defined]
+    if pid == 0:
+        try:
+            lg.info("from-child-pid=%d", os.getpid())
+            ok = client.flush(3000)
+            os._exit(0 if ok else 2)
+        except BaseException:
+            os._exit(3)
+    else:
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        lg.info("after-fork-parent")
+        assert client.flush(3000)
+
+        text = fork_log.read_text(encoding="utf-8")
+        assert "before-fork-parent" in text
+        assert f"from-child-pid={pid}" in text
+        assert "after-fork-parent" in text
