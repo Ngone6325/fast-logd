@@ -82,6 +82,24 @@ pip install "fast-logd[yaml]"
 
 ### 1. 启动 `fast-logd` 守护进程
 
+**方式 A — Unix Domain Socket（推荐用于 Linux / macOS 与 Docker `--network=host`，完全不占端口）：**
+
+```bash
+fast-logd --socket /tmp/fast-logd.sock --output logs/default.log --allowed-dir logs
+# 客户端设置环境变量：FAST_LOGD_ADDR=unix:///tmp/fast-logd.sock
+# 或代码中传参：fast_logd.configure(addr="unix:///tmp/fast-logd.sock", file="logs/app.log")
+```
+
+**方式 B — 动态随机端口 + `--addr-file`（跨平台 / Windows 友好，无需写死端口）：**
+
+```bash
+fast-logd --bind 127.0.0.1:0 --addr-file logs/fast-logd.addr --output logs/default.log --allowed-dir logs
+# 客户端设置环境变量：FAST_LOGD_ADDR=file:logs/fast-logd.addr
+# 或代码中传参：fast_logd.configure(addr="file:logs/fast-logd.addr", file="logs/app.log")
+```
+
+**方式 C — 固定回环 TCP（适合本地开发或 Docker bridge 独立网络）：**
+
 ```bash
 fast-logd --bind 127.0.0.1:19527 --output logs/default.log --allowed-dir logs
 ```
@@ -285,7 +303,10 @@ print(fast_logd.stats())
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--bind` | `127.0.0.1:19527` | 本地监听地址（建议仅绑定回环地址） |
+| `--bind` | `127.0.0.1:19527` | 监听地址：TCP `host:port`（支持 `:0` 自动分配端口）或 `unix:///path/to.sock` |
+| `--socket` | 无 | 改用 Unix Domain Socket 监听（Linux/macOS，零 TCP 端口占用） |
+| `--socket-mode` | `0600` | Unix Domain Socket 文件八进制权限（如 `0600`、`0660`） |
+| `--addr-file` | 无 | 将实际监听地址原子写入文件（配合 `--bind 127.0.0.1:0` 与客户端 `file:` 使用） |
 | `-o, --output` | `logs/app.log` | 默认 `sink_id=0` 兜底输出文件 |
 | `--allowed-dir` | 无（不限制） | 允许客户端动态注册写入的目录白名单（可重复传多个，**生产强烈建议开启**） |
 | `--max-size-mb` | `50` | 默认 sink 按大小轮转阈值（MiB，`0` 表示关闭） |

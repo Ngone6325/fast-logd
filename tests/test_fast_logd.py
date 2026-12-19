@@ -786,3 +786,162 @@ def test_emit_event_multi_payload_pairs_and_url_redaction(daemon: DaemonHandle) 
     assert row["request_body"]["password"] == "******"
     assert "resp-refresh-tok" not in str(row["response_body"])
     assert str(row["response_body"]).endswith("...(truncated)")
+
+
+def test_dynamic_port_addr_file_and_restart_on_new_port(tmp_path: Path) -> None:
+    """`--bind 127.0.0.1:0 --addr-file` avoids hardcoded ports and reconnects across port changes."""
+    from conftest import _find_daemon_binary
+
+    binary = _find_daemon_binary()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    app_log = log_dir / "ephemeral.log"
+    addr_file = tmp_path / "fast-logd.addr"
+
+    def start_ephemeral_daemon() -> tuple[subprocess.Popen[bytes], str]:
+        if addr_file.exists():
+            addr_file.unlink()
+        p = subprocess.Popen(
+            [
+                str(binary),
+                "--bind",
+                "127.0.0.1:0",
+                "--addr-file",
+                str(addr_file),
+                "--output",
+                str(log_dir / "default.log"),
+                "--allowed-dir",
+                str(log_dir),
+                "--flush-ms",
+                "10",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if addr_file.exists():
+                content = addr_file.read_text(encoding="utf-8").strip()
+                if content:
+                    return p, content
+            if p.poll() is not None:
+                out = p.stdout.read().decode("utf-8", errors="replace") if p.stdout else ""
+                raise RuntimeError(f"fast-logd exited early: {out}")
+            time.sleep(0.03)
+        p.kill()
+        raise TimeoutError("fast-logd did not write addr-file in time")
+
+    proc1, addr1 = start_ephemeral_daemon()
+    proc2: subprocess.Popen[bytes] | None = None
+    try:
+        assert addr1.startswith("127.0.0.1:") and not addr1.endswith(":0")
+        client = fast_logd.configure(
+            addr=f"file:{addr_file}",
+            console=False,
+            file=app_log,
+            level="INFO",
+            flush_ms=10,
+        )
+        lg = logging.getLogger("ephemeral.test")
+        lg.info("before-ephemeral-restart")
+        assert client.flush(3000)
+        assert "before-ephemeral-restart" in app_log.read_text(encoding="utf-8")
+
+        proc1.terminate()
+        proc1.wait(timeout=5)
+        # Note: Windows `TerminateProcess` does not trigger Ctrl+C handler, so remove stale file on Windows only.
+        if sys.platform != "win32":
+            assert not addr_file.exists()
+
+        proc2, addr2 = start_ephemeral_daemon()
+        assert addr2.startswith("127.0.0.1:") and not addr2.endswith(":0")
+
+        for i in range(10):
+            lg.info("after-ephemeral-restart-%d", i)
+            if client.flush(2000):
+                break
+            time.sleep(0.05)
+
+        lg.info("after-ephemeral-restart-final")
+        assert client.flush(3000)
+        text = app_log.read_text(encoding="utf-8")
+        assert "before-ephemeral-restart" in text
+        assert "after-ephemeral-restart-final" in text
+        assert client.stats()["reconnects"] >= 1
+    finally:
+        fast_logd.close(2000)
+        for p in (proc1, proc2):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix Domain Socket test for Linux/macOS")
+def test_unix_domain_socket_zero_port(tmp_path: Path) -> None:
+    """`--socket` / `unix://` runs with zero TCP ports, 0600 permissions, and cleans up on SIGTERM."""
+    from conftest import _find_daemon_binary
+
+    binary = _find_daemon_binary()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    app_log = log_dir / "uds.log"
+    sock_path = tmp_path / "fast-logd.sock"
+    addr_file = tmp_path / "fast-logd.addr"
+
+    proc = subprocess.Popen(
+        [
+            str(binary),
+            "--socket",
+            str(sock_path),
+            "--addr-file",
+            str(addr_file),
+            "--output",
+            str(log_dir / "default.log"),
+            "--allowed-dir",
+            str(log_dir),
+            "--flush-ms",
+            "10",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (sock_path.exists() and addr_file.exists()):
+            if proc.poll() is not None:
+                out = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
+                raise RuntimeError(f"fast-logd exited early: {out}")
+            time.sleep(0.03)
+        assert sock_path.exists()
+        assert (sock_path.stat().st_mode & 0o777) == 0o600
+        assert addr_file.read_text(encoding="utf-8").strip() == f"unix://{sock_path}"
+
+        client = fast_logd.configure(
+            addr=f"unix://{sock_path}",
+            console=False,
+            file=app_log,
+            level="INFO",
+            flush_ms=10,
+        )
+        with fast_logd.trace_context("uds-trace-1"):
+            logging.getLogger("uds.demo").info("hello over unix socket")
+        assert client.flush(3000)
+
+        text = app_log.read_text(encoding="utf-8")
+        assert "trace=uds-trace-1" in text
+        assert "hello over unix socket" in text
+        fast_logd.close(2000)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    assert not sock_path.exists()
+    assert not addr_file.exists()

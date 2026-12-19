@@ -82,11 +82,29 @@ pip install "fast-logd[yaml]"
 
 ### 1. Start the `fast-logd` daemon
 
+**Option A — Unix Domain Socket (recommended on Linux / macOS & Docker `--network=host`, zero TCP ports used):**
+
+```bash
+fast-logd --socket /tmp/fast-logd.sock --output logs/default.log --allowed-dir logs
+# Client: FAST_LOGD_ADDR=unix:///tmp/fast-logd.sock
+# or: fast_logd.configure(addr="unix:///tmp/fast-logd.sock", file="logs/app.log")
+```
+
+**Option B — Dynamic ephemeral port + `--addr-file` (cross-platform / Windows friendly, no hardcoded port):**
+
+```bash
+fast-logd --bind 127.0.0.1:0 --addr-file logs/fast-logd.addr --output logs/default.log --allowed-dir logs
+# Client: FAST_LOGD_ADDR=file:logs/fast-logd.addr
+# or: fast_logd.configure(addr="file:logs/fast-logd.addr", file="logs/app.log")
+```
+
+**Option C — Fixed loopback TCP (default for quick local tests & Docker bridge networks):**
+
 ```bash
 fast-logd --bind 127.0.0.1:19527 --output logs/default.log --allowed-dir logs
 ```
 
-> **Note**: You do not need to list every `.log` file on the daemon CLI. Clients dynamically register each file sink and its rotation/compression rules over TCP (bounded by `--allowed-dir`).
+> **Note**: You do not need to list every `.log` file on the daemon CLI. Clients dynamically register each file sink and its rotation/compression rules over the socket (bounded by `--allowed-dir`).
 > If you only need non-blocking colored console logging (`console=True` without file sinks), you don't even need to start the daemon — zero sockets are opened.
 
 ### 2. Configure in pure Python (no YAML required)
@@ -285,7 +303,10 @@ print(fast_logd.stats())
 
 | Flag | Default | Description |
 |---|---|---|
-| `--bind` | `127.0.0.1:19527` | Local TCP listen address (keep bound to loopback) |
+| `--bind` | `127.0.0.1:19527` | Listen endpoint: TCP `host:port` (supports `:0` ephemeral port) or `unix:///path/to.sock` |
+| `--socket` | *(none)* | Listen on a Unix Domain Socket path instead of TCP (Linux/macOS; zero ports used) |
+| `--socket-mode` | `0600` | Octal permissions for the Unix Domain Socket file (e.g. `0600`, `0660`) |
+| `--addr-file` | *(none)* | Atomically write the active endpoint (`host:port` or `unix://...`) for `file:` client discovery |
 | `-o, --output` | `logs/app.log` | Default output path for `sink_id=0` |
 | `--allowed-dir` | *(unrestricted)* | Allowed directory whitelist for client-registered file sinks (repeatable; **recommended in production**) |
 | `--max-size-mb` | `50` | Default sink size rotation threshold in MiB (`0` disables) |

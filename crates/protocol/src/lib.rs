@@ -1,9 +1,153 @@
+use std::fs;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 /// Default loopback TCP address for the local log aggregation daemon.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:19527";
+
+/// URI scheme prefix for Unix Domain Socket endpoints (e.g. `unix:///tmp/fast-logd.sock`).
+pub const UNIX_SCHEME: &str = "unix:";
+
+/// URI scheme prefix for dynamic address-file endpoints (e.g. `file:///tmp/fast-logd.addr`).
+pub const ADDR_FILE_SCHEME: &str = "file:";
+
+/// Parsed transport endpoint shared by the `fast-logd` daemon and client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// TCP `host:port` (e.g. `"127.0.0.1:19527"`, `"127.0.0.1:0"`, `"fast-logd:19527"`).
+    Tcp(String),
+    /// Unix Domain Socket filesystem path (Linux / macOS).
+    Unix(PathBuf),
+    /// Pointer file containing the actual bound endpoint (for ephemeral `:0` ports or discovery).
+    AddrFile(PathBuf),
+}
+
+impl Endpoint {
+    /// Parse a raw endpoint string into a `Tcp`, `Unix`, or `AddrFile` target.
+    pub fn parse(raw: &str) -> io::Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "endpoint address cannot be empty",
+            ));
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(UNIX_SCHEME) {
+            let path_str = rest.strip_prefix("//").unwrap_or(rest);
+            let normalized = strip_windows_file_uri_slash(path_str);
+            if normalized.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("empty unix socket path in endpoint '{trimmed}'"),
+                ));
+            }
+            return Ok(Self::Unix(PathBuf::from(normalized)));
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(ADDR_FILE_SCHEME) {
+            let path_str = rest.strip_prefix("//").unwrap_or(rest);
+            let normalized = strip_windows_file_uri_slash(path_str);
+            if normalized.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("empty address file path in endpoint '{trimmed}'"),
+                ));
+            }
+            return Ok(Self::AddrFile(PathBuf::from(normalized)));
+        }
+
+        Ok(Self::Tcp(trimmed.to_string()))
+    }
+}
+
+/// Strip the leading `/` from RFC 8089 Windows URIs like `/C:/tmp/fast-logd.addr`.
+#[inline]
+fn strip_windows_file_uri_slash(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        &s[1..]
+    } else {
+        s
+    }
+}
+
+/// Format a Unix socket path as a canonical `unix://...` endpoint string.
+pub fn format_unix_endpoint(path: &Path) -> String {
+    format!("unix://{}", path.to_string_lossy())
+}
+
+/// Resolve an endpoint string, dereferencing a single `file:` address pointer file if specified.
+///
+/// Rejects nested `file:` pointers to avoid recursion or misconfiguration loops.
+pub fn resolve_endpoint(raw: &str) -> io::Result<Endpoint> {
+    match Endpoint::parse(raw)? {
+        Endpoint::AddrFile(path) => {
+            let content = fs::read_to_string(&path)?;
+            let inner = content.trim();
+            if inner.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("address file '{}' is empty", path.display()),
+                ));
+            }
+            match Endpoint::parse(inner)? {
+                Endpoint::AddrFile(_) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "address file '{}' must not point to another file: endpoint",
+                        path.display()
+                    ),
+                )),
+                resolved => Ok(resolved),
+            }
+        }
+        direct => Ok(direct),
+    }
+}
+
+/// Atomically write the daemon's active endpoint string to `path` via `<tmp>` + rename.
+pub fn write_addr_file_atomic(path: &Path, endpoint: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("fast-logd.addr");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(endpoint.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Remove `path` only if its trimmed content still matches `expected`.
+///
+/// Prevents a shutting-down daemon from deleting a newer instance's address file.
+pub fn remove_addr_file_if_matches(path: &Path, expected: &str) {
+    if let Ok(content) = fs::read_to_string(path) {
+        if content.trim() == expected.trim() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
 
 /// Wire header size: 1-byte frame type + 4-byte big-endian payload length.
 pub const HEADER_LEN: usize = 5;
@@ -312,5 +456,90 @@ mod tests {
         let (ft, payload) = read_frame(&mut cursor).unwrap().unwrap();
         assert_eq!(ft, FRAME_BATCH);
         assert_eq!(payload, 5u16.to_be_bytes());
+    }
+
+    #[test]
+    fn parses_tcp_unix_and_addr_file_endpoints() {
+        assert_eq!(
+            Endpoint::parse("127.0.0.1:19527").unwrap(),
+            Endpoint::Tcp("127.0.0.1:19527".to_string())
+        );
+        assert_eq!(
+            Endpoint::parse("  fast-logd:0 ").unwrap(),
+            Endpoint::Tcp("fast-logd:0".to_string())
+        );
+        assert_eq!(
+            Endpoint::parse("unix:///run/fast-logd.sock").unwrap(),
+            Endpoint::Unix(PathBuf::from("/run/fast-logd.sock"))
+        );
+        assert_eq!(
+            Endpoint::parse("unix:/tmp/logd.sock").unwrap(),
+            Endpoint::Unix(PathBuf::from("/tmp/logd.sock"))
+        );
+        assert_eq!(
+            Endpoint::parse("file:///run/fast-logd.addr").unwrap(),
+            Endpoint::AddrFile(PathBuf::from("/run/fast-logd.addr"))
+        );
+        assert_eq!(
+            Endpoint::parse("file:///C:/Temp/fast-logd.addr").unwrap(),
+            Endpoint::AddrFile(PathBuf::from("C:/Temp/fast-logd.addr"))
+        );
+        assert_eq!(
+            Endpoint::parse(r"file:C:\Temp\fast-logd.addr").unwrap(),
+            Endpoint::AddrFile(PathBuf::from(r"C:\Temp\fast-logd.addr"))
+        );
+        assert_eq!(
+            Endpoint::parse("").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Endpoint::parse("unix://").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Endpoint::parse("file://").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn addr_file_atomic_write_resolve_and_conditional_remove() {
+        let dir =
+            std::env::temp_dir().join(format!("fast_logd_addrfile_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let addr_file = dir.join("nested").join("fast-logd.addr");
+
+        write_addr_file_atomic(&addr_file, "127.0.0.1:45678").unwrap();
+        let uri = format!("file://{}", addr_file.to_string_lossy());
+        assert_eq!(
+            resolve_endpoint(&uri).unwrap(),
+            Endpoint::Tcp("127.0.0.1:45678".to_string())
+        );
+
+        // Conditional remove ignores mismatch and deletes on match.
+        remove_addr_file_if_matches(&addr_file, "127.0.0.1:99999");
+        assert!(addr_file.exists());
+        remove_addr_file_if_matches(&addr_file, "127.0.0.1:45678");
+        assert!(!addr_file.exists());
+
+        // Rejects nested file: pointers.
+        write_addr_file_atomic(&addr_file, "file:///tmp/other.addr").unwrap();
+        assert_eq!(
+            resolve_endpoint(&uri).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Rejects empty addr file.
+        write_addr_file_atomic(&addr_file, "   ").unwrap();
+        assert_eq!(
+            resolve_endpoint(&uri).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // Direct unix endpoint formats cleanly.
+        let sock_uri = format_unix_endpoint(Path::new("/tmp/fast-logd.sock"));
+        assert_eq!(sock_uri, "unix:///tmp/fast-logd.sock");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

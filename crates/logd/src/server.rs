@@ -8,13 +8,78 @@ use fast_logd_protocol::{
     decode_header, encode_header, RegisterSinkSpec, DEFAULT_SINK_ID, FRAME_BATCH,
     FRAME_REGISTER_SINK, FRAME_SYNC_ACK, FRAME_SYNC_REQ, HEADER_LEN,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::manager::SinkManager;
 use crate::writer::WriterMsg;
+
+/// Bind a Unix Domain Socket, safely removing stale socket files without touching live daemons.
+///
+/// Sets file permissions to `mode` (defaults to `0o600` when `None`) so only authorized users
+/// on the host can submit logs.
+#[cfg(unix)]
+pub fn bind_unix_listener(
+    path: &std::path::Path,
+    mode: Option<u32>,
+) -> io::Result<tokio::net::UnixListener> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "refusing to replace non-socket path '{}' with unix listener",
+                    path.display()
+                ),
+            ));
+        }
+        match StdUnixStream::connect(path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "another fast-logd instance is already listening on '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                fs::remove_file(path)?;
+            }
+            Err(err) => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to probe existing socket '{}': {err}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let listener = tokio::net::UnixListener::bind(path)?;
+    let perm = mode.unwrap_or(0o600);
+    fs::set_permissions(path, fs::Permissions::from_mode(perm))?;
+    Ok(listener)
+}
 
 /// Accept worker TCP connections and route framed batches to their dedicated single writers.
 pub async fn run_server(
@@ -67,11 +132,65 @@ pub async fn run_server(
     Ok(())
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
+/// Accept worker Unix Domain Socket connections and route framed batches to single writers.
+#[cfg(unix)]
+pub async fn run_unix_server(
+    listener: tokio::net::UnixListener,
     manager: Arc<SinkManager>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let mut tasks = JoinSet::new();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            accept_res = listener.accept() => {
+                let (stream, _peer_addr) = match accept_res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("[fast-logd] unix accept error: {err}");
+                        continue;
+                    }
+                };
+                let mgr = Arc::clone(&manager);
+                let conn_shutdown = shutdown_rx.clone();
+                let active = Arc::clone(&active_conns);
+
+                tasks.spawn(async move {
+                    active.fetch_add(1, Ordering::Relaxed);
+                    if let Err(err) = handle_connection(stream, mgr, conn_shutdown).await {
+                        if !is_expected_disconnect(&err) {
+                            eprintln!("[fast-logd] unix connection error: {err}");
+                        }
+                    }
+                    active.fetch_sub(1, Ordering::Relaxed);
+                });
+
+                while tasks.try_join_next().is_some() {}
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+        }
+    }
+
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn handle_connection<S>(
+    mut stream: S,
+    manager: Arc<SinkManager>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut header = [0u8; HEADER_LEN];
     let mut conn_sinks: HashMap<u16, Sender<WriterMsg>> = HashMap::new();
     conn_sinks.insert(DEFAULT_SINK_ID, manager.default_sender());
@@ -379,6 +498,91 @@ mod tests {
             fs::read_to_string(&default_path).unwrap(),
             "default-sink-line\n"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unix_socket_bind_stale_cleanup_permissions_and_batch_delivery() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let dir = std::env::temp_dir().join(format!("fast_logd_uds_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let default_path = dir.join("default.log");
+        let sock_path = dir.join("logd.sock");
+
+        // Refuse to overwrite a regular file.
+        let regular_file = dir.join("not_a_socket");
+        fs::write(&regular_file, b"keep").unwrap();
+        assert_eq!(
+            bind_unix_listener(&regular_file, None).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(regular_file.exists());
+
+        // Bind socket with restrictive default 0600 permissions.
+        let listener = bind_unix_listener(&sock_path, None).unwrap();
+        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Live listener must refuse duplicate bind with AddrInUse.
+        assert_eq!(
+            bind_unix_listener(&sock_path, None).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+
+        let manager = Arc::new(
+            SinkManager::new(
+                WriterConfig {
+                    path: default_path.clone(),
+                    max_file_size: 0,
+                    rotate_daily: false,
+                    rotate_at: None,
+                    max_backups: 3,
+                    retention_days: 0,
+                    backup_naming: crate::writer::BackupNaming::Date,
+                    compression: crate::compress::CompressionKind::None,
+                    flush_bytes: 1024,
+                    flush_interval: Duration::from_millis(20),
+                },
+                128,
+                Vec::new(),
+            )
+            .unwrap(),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task =
+            tokio::spawn(run_unix_server(listener, Arc::clone(&manager), shutdown_rx));
+
+        let sp = sock_path.clone();
+        std::thread::spawn(move || {
+            let mut conn = StdUnixStream::connect(&sp).unwrap();
+            write_batch_frame(&mut conn, DEFAULT_SINK_ID, b"uds-hello-line\n").unwrap();
+            write_frame(&mut conn, FRAME_SYNC_REQ, &[]).unwrap();
+            let (ft, _) = read_frame(&mut conn).unwrap().unwrap();
+            assert_eq!(ft, FRAME_SYNC_ACK);
+        })
+        .join()
+        .unwrap();
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.unwrap().unwrap();
+        manager.shutdown_all();
+
+        assert_eq!(
+            fs::read_to_string(&default_path).unwrap(),
+            "uds-hello-line\n"
+        );
+
+        // Stale socket left after simulated crash must be replaced cleanly.
+        let listener2 = bind_unix_listener(&sock_path, Some(0o660)).unwrap();
+        let mode2 = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode2, 0o660);
+        drop(listener2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

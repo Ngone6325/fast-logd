@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -9,8 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Local, SecondsFormat};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 use fast_logd_protocol::{
-    read_frame, write_batch_frame, write_frame, write_register_sink_frame, RegisterSinkSpec,
-    DEFAULT_SINK_ID, FRAME_SYNC_ACK, FRAME_SYNC_REQ,
+    read_frame, resolve_endpoint, write_batch_frame, write_frame, write_register_sink_frame,
+    Endpoint, RegisterSinkSpec, DEFAULT_SINK_ID, FRAME_SYNC_ACK, FRAME_SYNC_REQ,
 };
 
 use crate::redact::{
@@ -395,10 +395,47 @@ pub fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
+enum ClientStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Read for ClientStream {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ClientStream {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
 struct SenderWorker {
     config: SenderConfig,
     stats: Arc<ClientStats>,
-    stream: Option<TcpStream>,
+    stream: Option<ClientStream>,
     sinks: Vec<SinkRule>,
     registered_specs: Vec<RegisterSinkSpec>,
     tcp_buffers: HashMap<u16, Vec<u8>>,
@@ -875,45 +912,79 @@ impl SenderWorker {
             return false;
         }
 
-        let resolved: Option<SocketAddr> = self
-            .config
-            .addr
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.next());
-
-        let Some(sock_addr) = resolved else {
-            self.schedule_backoff();
-            return false;
+        // Re-resolve on every connect/reconnect so `file:` addr-files track ephemeral port restarts.
+        let endpoint = match resolve_endpoint(&self.config.addr) {
+            Ok(ep) => ep,
+            Err(_) => {
+                self.schedule_backoff();
+                return false;
+            }
         };
 
-        match TcpStream::connect_timeout(&sock_addr, self.config.connect_timeout) {
-            Ok(mut stream) => {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-
-                for spec in &self.registered_specs {
-                    if write_register_sink_frame(&mut stream, spec).is_err() {
+        let mut stream = match endpoint {
+            Endpoint::Tcp(addr_str) => {
+                let resolved: Option<SocketAddr> =
+                    addr_str.to_socket_addrs().ok().and_then(|mut it| it.next());
+                let Some(sock_addr) = resolved else {
+                    self.schedule_backoff();
+                    return false;
+                };
+                match TcpStream::connect_timeout(&sock_addr, self.config.connect_timeout) {
+                    Ok(tcp) => {
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                        ClientStream::Tcp(tcp)
+                    }
+                    Err(_) => {
                         self.schedule_backoff();
                         return false;
                     }
                 }
-
-                if self.has_connected_once {
-                    self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
-                }
-                self.has_connected_once = true;
-                self.stream = Some(stream);
-                self.backoff = Duration::from_millis(50);
-                self.next_reconnect_at = now;
-                true
             }
-            Err(_) => {
+            Endpoint::Unix(sock_path) => {
+                #[cfg(unix)]
+                {
+                    match std::os::unix::net::UnixStream::connect(&sock_path) {
+                        Ok(uds) => {
+                            let _ = uds.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = uds.set_read_timeout(Some(Duration::from_secs(2)));
+                            ClientStream::Unix(uds)
+                        }
+                        Err(_) => {
+                            self.schedule_backoff();
+                            return false;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = sock_path;
+                    self.schedule_backoff();
+                    return false;
+                }
+            }
+            Endpoint::AddrFile(_) => {
                 self.schedule_backoff();
-                false
+                return false;
+            }
+        };
+
+        for spec in &self.registered_specs {
+            if write_register_sink_frame(&mut stream, spec).is_err() {
+                self.schedule_backoff();
+                return false;
             }
         }
+
+        if self.has_connected_once {
+            self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+        }
+        self.has_connected_once = true;
+        self.stream = Some(stream);
+        self.backoff = Duration::from_millis(50);
+        self.next_reconnect_at = now;
+        true
     }
 
     fn schedule_backoff(&mut self) {
