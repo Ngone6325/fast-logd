@@ -24,12 +24,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Clippy (protocol & logd)
-        run: cargo clippy -p fast-logd-protocol -p fast-logd --all-targets -- -D warnings
+      - name: Clippy (protocol, core & logd)
+        run: cargo clippy -p fast-logd-protocol -p fast-logd-core -p fast-logd --all-targets -- -D warnings
       - name: Clippy (pyclient)
         run: cargo clippy -p fast-logd-client --features extension-module -- -D warnings
       - name: Run Rust unit tests
-        run: cargo test -p fast-logd-protocol -p fast-logd
+        run: cargo test -p fast-logd-protocol -p fast-logd-core -p fast-logd
 
   python:
     name: Python ${{ matrix.python-version }} (${{ matrix.os }})
@@ -64,14 +64,5 @@ jobs:
         run: |
           maturin build --release --interpreter "$(which python)" --out dist
           python -m pip install --force-reinstall dist/*.whl
-      - name: Run pyclient Rust unit tests
-        shell: bash
-        run: |
-          PY_EXE="$(which python)"
-          PY_LIBDIR="$("$PY_EXE" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
-          PYO3_PYTHON="$PY_EXE" \
-          LD_LIBRARY_PATH="${PY_LIBDIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-          DYLD_LIBRARY_PATH="${PY_LIBDIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" \
-          cargo test -p fast-logd-client --lib
       - name: Run pytest integration suite
         run: pytest -v

@@ -347,6 +347,44 @@ print(fast_logd.stats())
 
 ---
 
+## Rust 原生接入（`fast-logd-core`）
+
+工作区已按与 `fast-gmssld` 一致的方式将纯 Rust 核心与 Python 绑定解耦：
+
+- `crates/protocol`（`fast-logd-protocol`）：二进制帧协议与端点解析（TCP / Unix Domain Socket / `file:`）。
+- `crates/core`（`fast-logd-core`）：**零 `pyo3` 依赖**的异步攒批客户端、路由过滤、模板编译、敏感脱敏与 `next_trace_id()`。
+- `crates/logd`（`fast-logd`）：单写守护进程与可内嵌的 `SinkManager` / `writer` 库。
+- `crates/pyclient`（`fast-logd-client`）：基于 `fast-logd-core` 的薄 PyO3 绑定层。
+
+```toml
+# Cargo.toml
+[dependencies]
+fast-logd-core = { git = "https://github.com/Ngone6325/fast-logd", package = "fast-logd-core" }
+```
+
+```rust
+use fast_logd_core::{
+    next_trace_id, now_millis, AsyncBatchSender, FormatStyle, RecordLog, SenderConfig, SinkTarget,
+};
+
+let sender = AsyncBatchSender::spawn(SenderConfig::default()).expect("start sender");
+sender.add_sink(SinkTarget::Stdout, 20, vec![], FormatStyle::Text, true, None);
+sender.try_enqueue_record(RecordLog {
+    ts_millis: now_millis(),
+    levelno: 20,
+    levelname: "INFO".into(),
+    logger_name: "svc.orders".into(),
+    lineno: line!(),
+    pid: std::process::id(),
+    trace_id: next_trace_id(),
+    message: "order created".into(),
+    exc_text: None,
+});
+sender.close(std::time::Duration::from_secs(2));
+```
+
+---
+
 ## 从源码编译与运行测试
 
 需要 Rust 工具链（`1.85+`）与 Python `3.10–3.15`（含无 GIL 版 `3.14t` / `3.15t`，`uv` / `maturin` / `pytest`）：

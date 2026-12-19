@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "fast-logd"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "clap",
@@ -250,19 +250,27 @@ dependencies = [
 
 [[package]]
 name = "fast-logd-client"
-version = "0.7.1"
+version = "0.8.0"
+dependencies = [
+ "fast-logd-core",
+ "fast-logd-protocol",
+ "pyo3",
+ "pyo3-build-config",
+]
+
+[[package]]
+name = "fast-logd-core"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
  "fast-logd-protocol",
- "pyo3",
- "pyo3-build-config",
  "serde_json",
 ]
 
 [[package]]
 name = "fast-logd-protocol"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "serde",
  "serde_json",

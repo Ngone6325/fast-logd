@@ -2,18 +2,20 @@
 resolver = "2"
 members = [
     "crates/protocol",
+    "crates/core",
     "crates/logd",
     "crates/pyclient",
 ]
 
 [workspace.package]
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Ngone6325/fast-logd"
 
 [workspace.dependencies]
 fast-logd-protocol = { path = "crates/protocol" }
+fast-logd-core = { path = "crates/core" }
 tokio = { version = "1", features = ["full"] }
 crossbeam-channel = "0.5"
 clap = { version = "4", features = ["derive"] }

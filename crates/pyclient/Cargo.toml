@@ -15,10 +15,8 @@ default = []
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+fast-logd-core = { workspace = true }
 fast-logd-protocol = { workspace = true }
-crossbeam-channel = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
 pyo3 = { workspace = true }
 
 [build-dependencies]

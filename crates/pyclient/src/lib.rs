@@ -1,47 +1,26 @@
 mod frame;
-mod redact;
-mod router;
-mod sender;
-mod template;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::sync::RwLock;
+use std::time::Duration;
 
+use fast_logd_core::redact::{redact_json_bytes, redact_url_str};
+use fast_logd_core::router::{parse_level_name, FormatStyle, SinkTarget};
+use fast_logd_core::sender::{
+    now_millis, AsyncBatchSender, EventLog, FieldValue, RecordLog, SenderConfig, StructuredLog,
+};
+use fast_logd_core::template::CompiledTemplate;
 use fast_logd_protocol::{RegisterSinkSpec, DEFAULT_SINK_ID};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
 
 use crate::frame::{caller_lineno, format_logging_message, read_contextvar_str};
-use crate::redact::{redact_json_bytes, redact_url_str};
-use crate::router::{parse_level_name, FormatStyle, SinkTarget};
-use crate::sender::{
-    now_millis, AsyncBatchSender, EventLog, FieldValue, RecordLog, SenderConfig, StructuredLog,
-};
-use crate::template::CompiledTemplate;
-
-static TRACE_PREFIX: OnceLock<String> = OnceLock::new();
-static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-#[inline]
-fn next_trace_hex() -> String {
-    let prefix = TRACE_PREFIX.get_or_init(|| {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let pid = std::process::id();
-        format!("{pid:08x}{:08x}", (nanos ^ (nanos >> 32)) as u32)
-    });
-    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}{seq:016x}")
-}
 
 /// Generate a 32-char unique hex trace ID using a process-unique prefix + atomic counter.
 #[pyfunction]
 fn next_trace_id() -> String {
-    next_trace_hex()
+    fast_logd_core::next_trace_id()
 }
 
 /// Redact sensitive keys inside a JSON (or `k=v&...` form) payload using Rust (`serde_json`),

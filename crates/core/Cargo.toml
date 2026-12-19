@@ -1,0 +1,13 @@
+[package]
+name = "fast-logd-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust async batch logging client, router, template compiler, and redactor for fast-logd"
+
+[dependencies]
+fast-logd-protocol = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }

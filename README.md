@@ -347,6 +347,44 @@ Subcommand: `fast-logd run [flags] -- <command...>` starts an embedded daemon, i
 
 ---
 
+## Native Rust Usage (`fast-logd-core`)
+
+The workspace splits the pure-Rust core from the Python binding (same pattern as `fast-gmssld`):
+
+- `crates/protocol` (`fast-logd-protocol`): wire framing & endpoints (TCP / Unix Domain Socket / `file:`).
+- `crates/core` (`fast-logd-core`): **zero-`pyo3`** async batch sender, router, template compiler, redactor, and `next_trace_id()`.
+- `crates/logd` (`fast-logd`): single-writer daemon binary & embeddable `SinkManager` / `writer` library.
+- `crates/pyclient` (`fast-logd-client`): thin PyO3 binding wrapping `fast-logd-core`.
+
+```toml
+# Cargo.toml
+[dependencies]
+fast-logd-core = { git = "https://github.com/Ngone6325/fast-logd", package = "fast-logd-core" }
+```
+
+```rust
+use fast_logd_core::{
+    next_trace_id, now_millis, AsyncBatchSender, FormatStyle, RecordLog, SenderConfig, SinkTarget,
+};
+
+let sender = AsyncBatchSender::spawn(SenderConfig::default()).expect("start sender");
+sender.add_sink(SinkTarget::Stdout, 20, vec![], FormatStyle::Text, true, None);
+sender.try_enqueue_record(RecordLog {
+    ts_millis: now_millis(),
+    levelno: 20,
+    levelname: "INFO".into(),
+    logger_name: "svc.orders".into(),
+    lineno: line!(),
+    pid: std::process::id(),
+    trace_id: next_trace_id(),
+    message: "order created".into(),
+    exc_text: None,
+});
+sender.close(std::time::Duration::from_secs(2));
+```
+
+---
+
 ## Building from Source & Running Tests
 
 Requirements: Rust toolchain (`1.85+`) and Python `3.10–3.15` (including free-threaded `3.14t` / `3.15t`, `uv` / `maturin` / `pytest`).
