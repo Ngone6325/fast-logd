@@ -77,7 +77,9 @@ def _normalize_endpoint(addr: str) -> str:
     trimmed = addr.strip()
     if trimmed.startswith("unix://"):
         raw = trimmed[len("unix://") :]
-        return f"unix://{Path(raw).expanduser().resolve().as_posix()}"
+        # Preserve symlinked prefixes like `/tmp` on macOS (avoids turning `/tmp` into
+        # `/private/tmp`, which wastes 8 bytes of SUN_LEN and mismatches the caller's string).
+        return f"unix://{Path(os.path.abspath(os.path.expanduser(raw))).as_posix()}"
     if trimmed.startswith("file:"):
         raw = trimmed[len("file:") :]
         return f"file:{Path(raw).expanduser().resolve().as_posix()}"

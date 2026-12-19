@@ -1150,7 +1150,7 @@ def test_auto_spawn_reuses_single_daemon_and_cleans_up(tmp_path: Path, monkeypat
         "c = fast_logd.configure(console=False, file=app_log, auto_spawn=True, flush_ms=10); "
         "addr = fast_logd.default_auto_spawn_addr(log_dir); "
         "addr2 = fast_logd.ensure_daemon(addr, allowed_dirs=[log_dir], runtime_dir=log_dir); "
-        "assert addr2 == addr; "
+        "assert addr2 == addr, f'{addr2!r} != {addr!r}'; "
         "logging.getLogger('auto.demo').info('auto-spawn-ok'); "
         "assert c.flush(3000); "
         f"Path({str(addr_file)!r}).write_text(addr, encoding='utf-8'); "
