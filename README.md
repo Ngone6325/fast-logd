@@ -43,6 +43,23 @@ Python Worker 1..N (PyO3 LogClient)
 - **Production guardrails**: Linux `fork()` auto-recovery, automatic exponential-backoff reconnect with sink re-registration, `ERROR`/`CRITICAL` fallback to `stderr` if the daemon is unreachable, and `--allowed-dir` directory whitelisting.
 - **Single-wheel distribution**: Each wheel bundles both the PyO3 extension and the native `fast-logd` binary — target machines do not need a Rust toolchain.
 
+### When Do You Need the `fast-logd` Daemon?
+
+A common question is: *"Pydantic is also written in Rust — why does `fast-logd` use a separate daemon process?"*
+
+| Mode | Separate `fast-logd` Daemon? | How It Works |
+|---|---|---|
+| **`stdout` / `stderr` only** (no `file` / `error_file`) | **No** | Lazy TCP connection opens **zero sockets**. Runs 100% in-process on a GIL-free Rust background thread (ideal for Docker / K8s with Fluent Bit, Vector, or Loki). |
+| **Writing local `.log` files** (`file` / `error_file` / `add_file`) | **Yes** | Routes file batches over local TCP to `fast-logd`, which owns one exclusive single-writer thread per `.log` file for lock-free writes, safe rotation, async compression, and retention cleanup. |
+
+**Why file logging needs a single-writer process across multiple workers:**
+In-process Rust libraries like Pydantic perform **stateless, in-memory CPU work**, so multiple OS worker processes never share mutable state. By contrast, multiple workers writing and rotating the **same `.log` file** cannot share an in-process Rust `Mutex` or `BufWriter`:
+- On **Windows**, one worker renaming a file while other workers still hold open handles fails with `PermissionError`.
+- On **Linux**, renaming creates a new inode while sibling workers keep writing into the old deleted/archived file descriptor.
+- Adding OS-level cross-process file locks (`flock` / `LockFileEx`) brings back lock contention and P99 latency spikes.
+
+Separating disk ownership into a single lightweight `fast-logd` process solves all three cleanly.
+
 ---
 
 ## Installation

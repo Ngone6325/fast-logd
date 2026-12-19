@@ -43,6 +43,23 @@ Python Worker 1..N (PyO3 LogClient)
 - **生产级容错**：Linux `fork()` 后自动重建后台线程并重注册全部 Sink；守护进程重启自动指数退避重连；守护进程短暂不可达时 `ERROR`/`CRITICAL` 自动降级输出到 `stderr` 防止核心报错丢失。
 - **单 Wheel 开箱即用**：每个 `.whl` 均内置 PyO3 扩展与原生 `fast-logd` 可执行文件，目标机器**无需安装 Rust**。
 
+### 什么时候需要启动独立的 `fast-logd` 守护进程？
+
+常见疑问：*“Pydantic 也是 Rust 写的，为什么不需要单独起进程，`fast-logd` 却有守护进程？”*
+
+| 使用模式 | 是否需要启 `fast-logd` 进程 | 运行机制 |
+|---|---|---|
+| **只输出到 `stdout` / `stderr`**（不配 `file` / `error_file`） | **不需要** | 延迟建连、**零网络连接**，纯进程内 Rust 后台线程脱 GIL 攒批写标准输出（适合 Docker / K8s 交由 Fluent Bit、Vector、Loki 采集）。 |
+| **需要写本地 `.log` 文件**（配了 `file` / `error_file` / `add_file`） | **需要** | 文件批次通过本地 TCP 汇聚给 `fast-logd`，由每个文件全局唯一的单写线程独占写盘、安全轮转、异步压缩与历史清理。 |
+
+**为什么多 Worker 写文件需要独立的单写进程？**
+Pydantic 做的是**无状态纯内存 CPU 计算**，各 Worker 进程间没有共享外部状态；而多 Worker 同时写并轮转**同一个 `.log` 文件**时，各 OS 进程内存隔离，进程内的 Rust `Mutex` 和 `BufWriter` 无法跨进程共享：
+- **Windows**：Worker 1 尝试重命名切分文件时，其他 Worker 仍持有文件句柄，会直接触发 `PermissionError`。
+- **Linux**：重命名会切换 inode，其他 Worker 仍往旧文件描述符写入，导致日志写进已归档或已删除的“幽灵文件”。
+- **跨进程文件锁**：强行加 `flock` / `LockFileEx` 又会重新引入锁竞争、拖垮高并发 P99 延迟。
+
+因此只在需要**落盘写文件**时才需要启用 `fast-logd` 单写守护进程；纯标准输出场景像普通 Python 扩展一样直接 `import` 即可。
+
 ---
 
 ## 安装
