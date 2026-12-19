@@ -882,66 +882,69 @@ def test_dynamic_port_addr_file_and_restart_on_new_port(tmp_path: Path) -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix Domain Socket test for Linux/macOS")
 def test_unix_domain_socket_zero_port(tmp_path: Path) -> None:
     """`--socket` / `unix://` runs with zero TCP ports, 0600 permissions, and cleans up on SIGTERM."""
+    import tempfile
     from conftest import _find_daemon_binary
 
     binary = _find_daemon_binary()
     log_dir = tmp_path / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     app_log = log_dir / "uds.log"
-    sock_path = tmp_path / "fast-logd.sock"
     addr_file = tmp_path / "fast-logd.addr"
 
-    proc = subprocess.Popen(
-        [
-            str(binary),
-            "--socket",
-            str(sock_path),
-            "--addr-file",
-            str(addr_file),
-            "--output",
-            str(log_dir / "default.log"),
-            "--allowed-dir",
-            str(log_dir),
-            "--flush-ms",
-            "10",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not (sock_path.exists() and addr_file.exists()):
-            if proc.poll() is not None:
-                out = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
-                raise RuntimeError(f"fast-logd exited early: {out}")
-            time.sleep(0.03)
-        assert sock_path.exists()
-        assert (sock_path.stat().st_mode & 0o777) == 0o600
-        assert addr_file.read_text(encoding="utf-8").strip() == f"unix://{sock_path}"
-
-        client = fast_logd.configure(
-            addr=f"unix://{sock_path}",
-            console=False,
-            file=app_log,
-            level="INFO",
-            flush_ms=10,
+    # Keep socket path well under macOS SUN_LEN (104 bytes) instead of pytest's deep tmp_path.
+    with tempfile.TemporaryDirectory(prefix="fl-", dir="/tmp") as sock_dir:
+        sock_path = Path(sock_dir) / "d.sock"
+        proc = subprocess.Popen(
+            [
+                str(binary),
+                "--socket",
+                str(sock_path),
+                "--addr-file",
+                str(addr_file),
+                "--output",
+                str(log_dir / "default.log"),
+                "--allowed-dir",
+                str(log_dir),
+                "--flush-ms",
+                "10",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
-        with fast_logd.trace_context("uds-trace-1"):
-            logging.getLogger("uds.demo").info("hello over unix socket")
-        assert client.flush(3000)
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not (sock_path.exists() and addr_file.exists()):
+                if proc.poll() is not None:
+                    out = proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
+                    raise RuntimeError(f"fast-logd exited early: {out}")
+                time.sleep(0.03)
+            assert sock_path.exists()
+            assert (sock_path.stat().st_mode & 0o777) == 0o600
+            assert addr_file.read_text(encoding="utf-8").strip() == f"unix://{sock_path}"
 
-        text = app_log.read_text(encoding="utf-8")
-        assert "trace=uds-trace-1" in text
-        assert "hello over unix socket" in text
-        fast_logd.close(2000)
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+            client = fast_logd.configure(
+                addr=f"unix://{sock_path}",
+                console=False,
+                file=app_log,
+                level="INFO",
+                flush_ms=10,
+            )
+            with fast_logd.trace_context("uds-trace-1"):
+                logging.getLogger("uds.demo").info("hello over unix socket")
+            assert client.flush(3000)
 
-    assert not sock_path.exists()
-    assert not addr_file.exists()
+            text = app_log.read_text(encoding="utf-8")
+            assert "trace=uds-trace-1" in text
+            assert "hello over unix socket" in text
+            fast_logd.close(2000)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+        assert not sock_path.exists()
+        assert not addr_file.exists()
