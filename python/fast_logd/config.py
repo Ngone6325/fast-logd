@@ -759,9 +759,51 @@ def add_file(
     return sink_id
 
 
+def _dedupe_dirs(paths: Sequence[Union[str, Path]]) -> list[Path]:
+    seen: set[str] = set()
+    result: list[Path] = []
+    for raw in paths:
+        d = Path(raw).expanduser().resolve()
+        key = str(d).lower() if os.name == "nt" else str(d)
+        if key not in seen:
+            seen.add(key)
+            result.append(d)
+    return result
+
+
+def _maybe_auto_spawn(
+    *,
+    auto_spawn: bool,
+    addr: Optional[str],
+    sink_paths: Sequence[Union[str, Path]],
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]],
+    daemon_parent_pid: Optional[int],
+) -> str:
+    env_addr = os.getenv("FAST_LOGD_ADDR")
+    explicit_addr = addr or env_addr
+    if auto_spawn and (sink_paths or explicit_addr):
+        from .daemon import ensure_daemon
+
+        parent_dirs = _dedupe_dirs([Path(p).expanduser().resolve().parent for p in sink_paths])
+        runtime_dir = parent_dirs[0] if parent_dirs else (Path.cwd() / "logs").resolve()
+        allowed_dirs: Sequence[Union[str, Path]] = (
+            list(daemon_allowed_dirs) if daemon_allowed_dirs is not None else parent_dirs
+        )
+        return ensure_daemon(
+            explicit_addr,
+            allowed_dirs=allowed_dirs,
+            runtime_dir=runtime_dir,
+            parent_pid=daemon_parent_pid,
+        )
+    return explicit_addr or "127.0.0.1:19527"
+
+
 def configure(
     *,
     addr: Optional[str] = None,
+    auto_spawn: bool = False,
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    daemon_parent_pid: Optional[int] = None,
     console: Union[bool, str] = True,
     file: Optional[Union[str, Path]] = None,
     error_file: Optional[Union[str, Path]] = None,
@@ -805,7 +847,18 @@ def configure(
         logging.getLogger(__name__).info("ready")
         ```
     """
-    resolved_addr = addr or os.getenv("FAST_LOGD_ADDR") or "127.0.0.1:19527"
+    sink_paths: list[Path] = []
+    if file is not None:
+        sink_paths.append(Path(file))
+    if error_file is not None:
+        sink_paths.append(Path(error_file))
+    resolved_addr = _maybe_auto_spawn(
+        auto_spawn=auto_spawn,
+        addr=addr,
+        sink_paths=sink_paths,
+        daemon_allowed_dirs=daemon_allowed_dirs,
+        daemon_parent_pid=daemon_parent_pid,
+    )
     client = LogClient(
         addr=resolved_addr,
         queue_capacity=queue_capacity,
@@ -900,6 +953,9 @@ def configure_from_dict(
     *,
     base_dir: Optional[Union[str, Path]] = None,
     addr: Optional[str] = None,
+    auto_spawn: Optional[bool] = None,
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    daemon_parent_pid: Optional[int] = None,
     trace_id_var: Optional[ContextVar[str]] = None,
     trace_id_getter: Optional[Callable[[], str]] = None,
     queue_capacity: Optional[int] = None,
@@ -921,7 +977,54 @@ def configure_from_dict(
         or config.get("daemon")
         or {}
     )
-    resolved_addr = addr or daemon_cfg.get("addr") or os.getenv("FAST_LOGD_ADDR") or "127.0.0.1:19527"
+    root_dir = Path(base_dir) if base_dir is not None else Path.cwd()
+    service_name = str(
+        os.getenv("SERVICE_NAME")
+        or config.get("service_name")
+        or config.get("serviceName")
+        or "app"
+    )
+    tpl_vars = {"service_name": service_name, "serviceName": service_name}
+
+    raw_sinks: list[Dict[str, Any]] = []
+    if isinstance(config.get("sinks"), list):
+        raw_sinks.extend(s for s in config["sinks"] if isinstance(s, dict))
+    elif isinstance(config.get("logging"), dict):
+        raw_sinks.extend(s for s in config["logging"].values() if isinstance(s, dict))
+
+    file_sink_paths: list[Path] = []
+    for sink_cfg in raw_sinks:
+        target = sink_cfg.get("target") if "target" in sink_cfg else sink_cfg.get("sink")
+        if (
+            isinstance(target, (str, Path))
+            and target not in ("sys.stdout", "stdout", "sys.stderr", "stderr")
+        ):
+            rendered = Template(str(target)).safe_substitute(tpl_vars)
+            sink_p = Path(rendered)
+            if not sink_p.is_absolute():
+                sink_p = root_dir.joinpath(*sink_p.as_posix().split("/"))
+            file_sink_paths.append(sink_p)
+
+    resolved_auto_spawn = bool(
+        auto_spawn if auto_spawn is not None else daemon_cfg.get("auto_spawn", False)
+    )
+    resolved_allowed_dirs = (
+        daemon_allowed_dirs
+        if daemon_allowed_dirs is not None
+        else daemon_cfg.get("allowed_dirs")
+    )
+    resolved_parent_pid = (
+        daemon_parent_pid
+        if daemon_parent_pid is not None
+        else daemon_cfg.get("parent_pid")
+    )
+    resolved_addr = _maybe_auto_spawn(
+        auto_spawn=resolved_auto_spawn,
+        addr=addr or daemon_cfg.get("addr"),
+        sink_paths=file_sink_paths,
+        daemon_allowed_dirs=resolved_allowed_dirs,
+        daemon_parent_pid=resolved_parent_pid,
+    )
     resolved_qcap = int(
         queue_capacity if queue_capacity is not None else daemon_cfg.get("queue_capacity", 32768)
     )
@@ -958,21 +1061,6 @@ def configure_from_dict(
         disable_logging_overhead=disable_logging_overhead,
         register_atexit=register_atexit,
     )
-
-    root_dir = Path(base_dir) if base_dir is not None else Path.cwd()
-    service_name = str(
-        os.getenv("SERVICE_NAME")
-        or config.get("service_name")
-        or config.get("serviceName")
-        or "app"
-    )
-    tpl_vars = {"service_name": service_name, "serviceName": service_name}
-
-    raw_sinks: list[Dict[str, Any]] = []
-    if isinstance(config.get("sinks"), list):
-        raw_sinks.extend(s for s in config["sinks"] if isinstance(s, dict))
-    elif isinstance(config.get("logging"), dict):
-        raw_sinks.extend(s for s in config["logging"].values() if isinstance(s, dict))
 
     for sink_cfg in raw_sinks:
         target = sink_cfg.get("target") if "target" in sink_cfg else sink_cfg.get("sink")
@@ -1034,6 +1122,9 @@ def configure_from_yaml(
     *,
     base_dir: Optional[Union[str, Path]] = None,
     addr: Optional[str] = None,
+    auto_spawn: Optional[bool] = None,
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    daemon_parent_pid: Optional[int] = None,
     trace_id_var: Optional[ContextVar[str]] = None,
     trace_id_getter: Optional[Callable[[], str]] = None,
     queue_capacity: Optional[int] = None,
@@ -1051,6 +1142,9 @@ def configure_from_yaml(
         data,
         base_dir=base_dir,
         addr=addr,
+        auto_spawn=auto_spawn,
+        daemon_allowed_dirs=daemon_allowed_dirs,
+        daemon_parent_pid=daemon_parent_pid,
         trace_id_var=trace_id_var,
         trace_id_getter=trace_id_getter,
         queue_capacity=queue_capacity,

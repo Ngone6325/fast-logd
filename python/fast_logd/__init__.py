@@ -28,7 +28,9 @@ from .config import (
     trace_context,
 )
 
-__version__ = "0.6.0"
+from .daemon import default_auto_spawn_addr, ensure_daemon, find_daemon_binary
+
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
@@ -40,6 +42,9 @@ __all__ = [
     "configure_from_dict",
     "configure_from_yaml",
     "load_yaml_config",
+    "ensure_daemon",
+    "find_daemon_binary",
+    "default_auto_spawn_addr",
     "add_console",
     "add_file",
     "create_client",

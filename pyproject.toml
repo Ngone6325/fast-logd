@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "fast-logd"
-version = "0.6.0"
+version = "0.7.0"
 description = "Lock-free single-writer Rust log aggregation daemon & GIL-free PyO3 client for multi-process Python"
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -142,6 +142,9 @@ class InterceptHandler(logging.Handler):
 def configure(
     *,
     addr: Optional[str] = None,
+    auto_spawn: bool = False,
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    daemon_parent_pid: Optional[int] = None,
     console: Union[bool, str] = True,
     file: Optional[Union[str, Path]] = None,
     error_file: Optional[Union[str, Path]] = None,
@@ -199,6 +202,9 @@ def configure_from_dict(
     *,
     base_dir: Optional[Union[str, Path]] = None,
     addr: Optional[str] = None,
+    auto_spawn: Optional[bool] = None,
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    daemon_parent_pid: Optional[int] = None,
     trace_id_var: Optional[ContextVar[str]] = None,
     trace_id_getter: Optional[Callable[[], str]] = None,
     queue_capacity: Optional[int] = None,
@@ -216,6 +222,9 @@ def configure_from_yaml(
     *,
     base_dir: Optional[Union[str, Path]] = None,
     addr: Optional[str] = None,
+    auto_spawn: Optional[bool] = None,
+    daemon_allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    daemon_parent_pid: Optional[int] = None,
     trace_id_var: Optional[ContextVar[str]] = None,
     trace_id_getter: Optional[Callable[[], str]] = None,
     queue_capacity: Optional[int] = None,
@@ -228,6 +237,19 @@ def configure_from_yaml(
     register_atexit: bool = True,
 ) -> LogClient: ...
 
+def find_daemon_binary(explicit: Optional[Union[str, Path]] = None) -> Path: ...
+def default_auto_spawn_addr(runtime_dir: Union[str, Path]) -> str: ...
+def ensure_daemon(
+    addr: Optional[str] = None,
+    *,
+    allowed_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    default_output: Optional[Union[str, Path]] = None,
+    runtime_dir: Optional[Union[str, Path]] = None,
+    socket_mode: str = "0600",
+    parent_pid: Optional[int] = None,
+    startup_timeout: float = 5.0,
+    binary: Optional[Union[str, Path]] = None,
+) -> str: ...
 def create_client(
     addr: str = "127.0.0.1:19527",
     *,

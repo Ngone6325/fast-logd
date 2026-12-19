@@ -1,9 +1,12 @@
 use std::io;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{Args as ClapArgs, Parser, Subcommand};
 use fast_logd::compress::CompressionKind;
 use fast_logd::manager::SinkManager;
 use fast_logd::server::run_server;
@@ -14,16 +17,11 @@ use fast_logd_protocol::{
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "fast-logd",
-    version,
-    about = "Lock-free single-writer multi-sink async log aggregation daemon with safe rotation & async compression"
-)]
-struct Args {
+#[derive(ClapArgs, Debug, Clone)]
+struct DaemonOpts {
     /// Listen endpoint: TCP `host:port` (e.g. `127.0.0.1:0`) or `unix:///path/to.sock`.
-    #[arg(long, default_value = DEFAULT_ADDR, conflicts_with = "socket")]
-    bind: String,
+    #[arg(long, conflicts_with = "socket")]
+    bind: Option<String>,
 
     /// Listen on a Unix Domain Socket path instead of TCP (Linux/macOS; zero TCP ports used).
     #[arg(long)]
@@ -88,6 +86,40 @@ struct Args {
     /// Bounded channel capacity per sink.
     #[arg(long, default_value_t = 4096)]
     queue_capacity: usize,
+
+    /// Automatically shut down gracefully once the given parent process PID exits.
+    #[arg(long)]
+    parent_pid: Option<u32>,
+}
+
+#[derive(ClapArgs, Debug)]
+struct RunArgs {
+    #[command(flatten)]
+    daemon: DaemonOpts,
+
+    /// Command and arguments to run with `FAST_LOGD_ADDR` injected (e.g. `-- uvicorn app:app`).
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+    command: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Start an embedded `fast-logd`, inject `FAST_LOGD_ADDR`, run a child command, and shut down in order.
+    Run(RunArgs),
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "fast-logd",
+    version,
+    about = "Lock-free single-writer multi-sink async log aggregation daemon with safe rotation & async compression"
+)]
+struct Cli {
+    #[command(flatten)]
+    daemon: DaemonOpts,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
 }
 
 struct CleanupGuard {
@@ -106,6 +138,45 @@ impl Drop for CleanupGuard {
         }
         #[cfg(not(unix))]
         let _ = &self.socket_path;
+    }
+}
+
+enum BoundListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+struct ActiveDaemon {
+    display_addr: String,
+    manager: Arc<SinkManager>,
+    shutdown_tx: watch::Sender<bool>,
+    server_task: tokio::task::JoinHandle<io::Result<()>>,
+    guard: CleanupGuard,
+}
+
+impl ActiveDaemon {
+    async fn shutdown(self, quiet: bool) {
+        let _ = self.shutdown_tx.send(true);
+        if let Err(err) = self
+            .server_task
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)))
+        {
+            eprintln!("[fast-logd] server error during shutdown: {err}");
+        }
+        let stats = self.manager.shutdown_all();
+        drop(self.guard);
+        if !quiet {
+            eprintln!(
+                "[fast-logd] stopped. sinks={}, batches={}, bytes={}, rotations={}, errors={}",
+                stats.sink_count,
+                stats.total_batches,
+                stats.total_bytes,
+                stats.rotations,
+                stats.write_errors,
+            );
+        }
     }
 }
 
@@ -132,39 +203,61 @@ fn parse_octal_mode(raw: &str) -> io::Result<u32> {
 }
 
 #[cfg(unix)]
-fn resolve_abs_path(path: &std::path::Path) -> PathBuf {
+fn resolve_abs_path(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-enum BoundListener {
-    Tcp(TcpListener),
+fn default_run_endpoint() -> Endpoint {
     #[cfg(unix)]
-    Unix(tokio::net::UnixListener),
+    {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let sock = PathBuf::from(format!(
+            "/tmp/fast-logd-{}-{nanos:08x}.sock",
+            std::process::id()
+        ));
+        Endpoint::Unix(sock)
+    }
+    #[cfg(not(unix))]
+    {
+        Endpoint::Tcp("127.0.0.1:0".to_string())
+    }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-    let max_file_size = args
-        .max_size_bytes
-        .unwrap_or_else(|| args.max_size_mb.saturating_mul(1024 * 1024));
-    let rotate_at = parse_rotate_time(args.rotate_at.as_deref());
-    let compression = CompressionKind::parse(&args.compression);
-    let backup_naming = BackupNaming::parse(&args.backup_naming);
+fn resolve_daemon_endpoint(opts: &DaemonOpts, is_run_mode: bool) -> io::Result<Endpoint> {
+    if let Some(sock_path) = &opts.socket {
+        return Ok(Endpoint::Unix(sock_path.clone()));
+    }
+    if let Some(bind) = &opts.bind {
+        return match Endpoint::parse(bind)? {
+            Endpoint::AddrFile(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--bind cannot be a file: pointer; use --addr-file to publish the bound address",
+            )),
+            other => Ok(other),
+        };
+    }
+    if is_run_mode {
+        Ok(default_run_endpoint())
+    } else {
+        Ok(Endpoint::Tcp(DEFAULT_ADDR.to_string()))
+    }
+}
 
-    let endpoint = match &args.socket {
-        Some(sock_path) => Endpoint::Unix(sock_path.clone()),
-        None => match Endpoint::parse(&args.bind)? {
-            Endpoint::AddrFile(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "--bind cannot be a file: pointer; use --addr-file to publish the bound address",
-                )
-                .into());
-            }
-            other => other,
-        },
-    };
+async fn start_daemon(
+    opts: &DaemonOpts,
+    is_run_mode: bool,
+) -> Result<ActiveDaemon, Box<dyn std::error::Error>> {
+    let max_file_size = opts
+        .max_size_bytes
+        .unwrap_or_else(|| opts.max_size_mb.saturating_mul(1024 * 1024));
+    let rotate_at = parse_rotate_time(opts.rotate_at.as_deref());
+    let compression = CompressionKind::parse(&opts.compression);
+    let backup_naming = BackupNaming::parse(&opts.backup_naming);
+
+    let endpoint = resolve_daemon_endpoint(opts, is_run_mode)?;
 
     let (display_addr, bound_listener, sock_cleanup_path) = match endpoint {
         Endpoint::Tcp(bind_addr) => {
@@ -175,7 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Endpoint::Unix(sock_path) => {
             #[cfg(unix)]
             {
-                let mode = parse_octal_mode(&args.socket_mode)?;
+                let mode = parse_octal_mode(&opts.socket_mode)?;
                 let abs_sock = resolve_abs_path(&sock_path);
                 let listener = fast_logd::server::bind_unix_listener(&abs_sock, Some(mode))?;
                 let display = fast_logd_protocol::format_unix_endpoint(&abs_sock);
@@ -200,40 +293,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr_file: None,
     };
 
-    if let Some(addr_file) = &args.addr_file {
+    if let Some(addr_file) = &opts.addr_file {
         write_addr_file_atomic(addr_file, &display_addr)?;
         guard.addr_file = Some((addr_file.clone(), display_addr.clone()));
     }
 
     let manager = Arc::new(SinkManager::new(
         WriterConfig {
-            path: args.output.clone(),
+            path: opts.output.clone(),
             max_file_size,
-            rotate_daily: args.rotate_daily || rotate_at.is_some(),
+            rotate_daily: opts.rotate_daily || rotate_at.is_some(),
             rotate_at,
-            max_backups: args.max_backups,
-            retention_days: args.retention_days,
+            max_backups: opts.max_backups,
+            retention_days: opts.retention_days,
             backup_naming,
             compression,
-            flush_bytes: args.flush_kb * 1024,
-            flush_interval: Duration::from_millis(args.flush_ms),
+            flush_bytes: opts.flush_kb * 1024,
+            flush_interval: Duration::from_millis(opts.flush_ms),
         },
-        args.queue_capacity,
-        args.allowed_dirs.clone(),
+        opts.queue_capacity,
+        opts.allowed_dirs.clone(),
     )?);
 
-    let addr_file_note = args
+    let addr_file_note = opts
         .addr_file
         .as_ref()
         .map(|p| format!(", addr_file={}", p.display()))
         .unwrap_or_default();
+    let parent_note = opts
+        .parent_pid
+        .map(|p| format!(", parent_pid={p}"))
+        .unwrap_or_default();
     eprintln!(
-        "[fast-logd] listening on {display_addr}{addr_file_note}, default_output={}, max_size={}B, daily={}, comp={:?}, allowed_dirs={}",
-        args.output.display(),
+        "[fast-logd] listening on {display_addr}{addr_file_note}{parent_note}, default_output={}, max_size={}B, daily={}, comp={:?}, allowed_dirs={}",
+        opts.output.display(),
         max_file_size,
-        args.rotate_daily || rotate_at.is_some(),
+        opts.rotate_daily || rotate_at.is_some(),
         compression,
-        args.allowed_dirs.len()
+        opts.allowed_dirs.len()
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -249,39 +346,210 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )),
     };
 
-    wait_for_shutdown_signal().await?;
-    eprintln!("[fast-logd] shutting down gracefully...");
-    let _ = shutdown_tx.send(true);
-
-    if let Err(err) = server_task.await? {
-        eprintln!("[fast-logd] server error during shutdown: {err}");
-    }
-
-    let stats = manager.shutdown_all();
-    drop(guard);
-    eprintln!(
-        "[fast-logd] stopped. sinks={}, batches={}, bytes={}, rotations={}, errors={}",
-        stats.sink_count,
-        stats.total_batches,
-        stats.total_bytes,
-        stats.rotations,
-        stats.write_errors,
-    );
-    Ok(())
+    Ok(ActiveDaemon {
+        display_addr,
+        manager,
+        shutdown_tx,
+        server_task,
+        guard,
+    })
 }
 
-async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+async fn run_wrapped_command(run_args: RunArgs) -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let daemon = start_daemon(&run_args.daemon, true).await?;
+    let program = &run_args.command[0];
+    let args = &run_args.command[1..];
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .env("FAST_LOGD_ADDR", &daemon.display_addr)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("[fast-logd] failed to spawn '{program}': {err}");
+            daemon.shutdown(true).await;
+            return Err(Box::new(err));
+        }
+    };
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        sig_res = wait_for_shutdown_signal() => {
+            let reason = sig_res?;
+            eprintln!("[fast-logd] signal received, stopping child process before flushing logs...");
+            #[cfg(unix)]
+            if matches!(reason, ShutdownReason::SigTerm) {
+                if let Some(pid) = child.id() {
+                    send_sigterm(pid);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = reason;
+            match tokio::time::timeout(Duration::from_secs(15), child.wait()).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    eprintln!("[fast-logd] child did not exit within 15s, terminating...");
+                    let _ = child.start_kill();
+                    child.wait().await?
+                }
+            }
+        }
+    };
+
+    daemon.shutdown(false).await;
+    let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+    Ok(ExitCode::from(code))
+}
+
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    const SIGTERM: i32 = 15;
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: Calling POSIX `kill(pid, SIGTERM)` on our live child process.
+    unsafe {
+        let _ = kill(pid as i32, SIGTERM);
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_parent_exit(ppid: u32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const ESRCH: i32 = 3;
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // SAFETY: Signal 0 performs an existence check only and sends no signal.
+        let rc = unsafe { kill(ppid as i32, 0) };
+        if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_parent_exit(ppid: u32) {
+    let _ = tokio::task::spawn_blocking(move || {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const INFINITE: u32 = 0xFFFF_FFFF;
+        extern "system" {
+            fn OpenProcess(
+                desired_access: u32,
+                inherit_handle: i32,
+                process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+            fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+        }
+        // SAFETY: Standard Win32 process synchronization handle wait and immediate close.
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, ppid);
+            if handle.is_null() {
+                return;
+            }
+            let _ = WaitForSingleObject(handle, INFINITE);
+            let _ = CloseHandle(handle);
+        }
+    })
+    .await;
+}
+
+enum ShutdownReason {
+    SigInt,
+    #[cfg(unix)]
+    SigTerm,
+}
+
+async fn wait_for_shutdown_signal() -> io::Result<ShutdownReason> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
         let mut sigterm = signal(SignalKind::terminate())?;
         tokio::select! {
-            res = tokio::signal::ctrl_c() => res,
-            _ = sigterm.recv() => Ok(()),
+            res = tokio::signal::ctrl_c() => res.map(|()| ShutdownReason::SigInt),
+            _ = sigterm.recv() => Ok(ShutdownReason::SigTerm),
         }
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c().await
+        tokio::signal::ctrl_c()
+            .await
+            .map(|()| ShutdownReason::SigInt)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    if let Some(Commands::Run(run_args)) = cli.command {
+        return run_wrapped_command(run_args).await;
+    }
+
+    let daemon = start_daemon(&cli.daemon, false).await?;
+    if let Some(ppid) = cli.daemon.parent_pid.filter(|&p| p > 0) {
+        tokio::select! {
+            res = wait_for_shutdown_signal() => { res?; }
+            _ = wait_for_parent_exit(ppid) => {
+                eprintln!("[fast-logd] parent process {ppid} exited, shutting down gracefully...");
+            }
+        }
+    } else {
+        wait_for_shutdown_signal().await?;
+    }
+
+    eprintln!("[fast-logd] shutting down gracefully...");
+    daemon.shutdown(false).await;
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_standalone_and_run_subcommand() {
+        let standalone = Cli::try_parse_from([
+            "fast-logd",
+            "--bind",
+            "127.0.0.1:0",
+            "--parent-pid",
+            "1234",
+            "--output",
+            "logs/a.log",
+        ])
+        .unwrap();
+        assert!(standalone.command.is_none());
+        assert_eq!(standalone.daemon.bind.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(standalone.daemon.parent_pid, Some(1234));
+
+        let run_cli = Cli::try_parse_from([
+            "fast-logd",
+            "run",
+            "--allowed-dir",
+            "logs",
+            "--",
+            "uvicorn",
+            "app:app",
+            "--workers",
+            "4",
+            "--no-access-log",
+        ])
+        .unwrap();
+        match run_cli.command {
+            Some(Commands::Run(run_args)) => {
+                assert_eq!(run_args.daemon.allowed_dirs, vec![PathBuf::from("logs")]);
+                assert_eq!(
+                    run_args.command,
+                    vec!["uvicorn", "app:app", "--workers", "4", "--no-access-log"]
+                );
+            }
+            None => panic!("expected Run subcommand"),
+        }
     }
 }

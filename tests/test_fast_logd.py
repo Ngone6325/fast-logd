@@ -994,3 +994,180 @@ def test_trace_and_success_dedicated_methods(daemon: DaemonHandle) -> None:
     assert msgs["fallback-success"]["level"] == "SUCCESS"
     assert msgs["client-success"]["level"] == "SUCCESS"
     assert msgs["client-success"]["amount"] == 88.5
+
+
+def test_run_subcommand_injects_addr_and_flushes_logs(tmp_path: Path) -> None:
+    """`fast-logd run -- <cmd>` injects `FAST_LOGD_ADDR`, flushes logs, and propagates exit code."""
+    from conftest import _find_daemon_binary
+
+    binary = _find_daemon_binary()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    app_log = log_dir / "wrapped.log"
+
+    child_code = (
+        "import logging, os, sys, fast_logd; "
+        "addr = os.environ['FAST_LOGD_ADDR']; "
+        "assert addr.startswith('127.0.0.1:') if sys.platform == 'win32' else addr.startswith('unix://'), addr; "
+        f"fast_logd.configure(console=False, file={str(app_log)!r}, flush_ms=10); "
+        "logging.getLogger('wrap.demo').info('hello-from-run-wrapper'); "
+        "assert fast_logd.close(3000)"
+    )
+    res = subprocess.run(
+        [
+            str(binary),
+            "run",
+            "--output",
+            str(log_dir / "default.log"),
+            "--allowed-dir",
+            str(log_dir),
+            "--flush-ms",
+            "10",
+            "--",
+            sys.executable,
+            "-c",
+            child_code,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "hello-from-run-wrapper" in app_log.read_text(encoding="utf-8")
+
+    # Non-zero exit code from the child command must be propagated verbatim.
+    fail_res = subprocess.run(
+        [
+            str(binary),
+            "run",
+            "--output",
+            str(log_dir / "default.log"),
+            "--allowed-dir",
+            str(log_dir),
+            "--",
+            sys.executable,
+            "-c",
+            "raise SystemExit(7)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert fail_res.returncode == 7, fail_res.stderr
+
+
+def test_parent_pid_watchdog_shuts_down_daemon(tmp_path: Path) -> None:
+    """`--parent-pid` shuts down `fast-logd` cleanly once its parent process exits."""
+    from conftest import _find_daemon_binary
+
+    binary = _find_daemon_binary()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    addr_file = tmp_path / "watchdog.addr"
+    pid_file = tmp_path / "daemon.pid"
+
+    launcher = (
+        "import os, subprocess, time; from pathlib import Path; "
+        f"addr_file = Path({str(addr_file)!r}); "
+        f"pid_file = Path({str(pid_file)!r}); "
+        "p = subprocess.Popen(["
+        f"{str(binary)!r}, '--bind', '127.0.0.1:0', "
+        "'--addr-file', str(addr_file), "
+        f"'--output', {str(log_dir / 'default.log')!r}, "
+        "'--parent-pid', str(os.getpid())"
+        "], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True); "
+        "deadline = time.monotonic() + 5.0; "
+        "exec('while time.monotonic() < deadline and not addr_file.exists(): time.sleep(0.02)'); "
+        "assert addr_file.exists(); "
+        "pid_file.write_text(str(p.pid), encoding='utf-8')"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", launcher],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    daemon_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+    def _pid_alive(pid: int) -> bool:
+        if os.name == "nt":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            if not handle:
+                return False
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+
+    try:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and _pid_alive(daemon_pid):
+            time.sleep(0.05)
+        assert not _pid_alive(daemon_pid), f"daemon pid {daemon_pid} did not exit after parent"
+    finally:
+        if _pid_alive(daemon_pid):
+            try:
+                os.kill(daemon_pid, 15)
+            except OSError:
+                pass
+
+
+def test_auto_spawn_reuses_single_daemon_and_cleans_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`auto_spawn=True` spawns one shared daemon, skips console-only, and cleans up on parent exit."""
+    from fast_logd.daemon import _probe_endpoint
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    app_log = log_dir / "auto.log"
+    addr_file = tmp_path / "auto_addr.txt"
+
+    # Console-only mode must NOT invoke `ensure_daemon`.
+    monkeypatch.delenv("FAST_LOGD_ADDR", raising=False)
+    monkeypatch.setattr(
+        "fast_logd.daemon.ensure_daemon",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not spawn for console-only")),
+    )
+    fast_logd.configure(console=True, file=None, error_file=None, auto_spawn=True)
+    fast_logd.close(1000)
+
+    helper = (
+        "import logging, fast_logd; from pathlib import Path; "
+        f"log_dir = Path({str(log_dir)!r}); "
+        f"app_log = Path({str(app_log)!r}); "
+        "env_removed = __import__('os').environ.pop('FAST_LOGD_ADDR', None); "
+        "c = fast_logd.configure(console=False, file=app_log, auto_spawn=True, flush_ms=10); "
+        "addr = fast_logd.default_auto_spawn_addr(log_dir); "
+        "addr2 = fast_logd.ensure_daemon(addr, allowed_dirs=[log_dir], runtime_dir=log_dir); "
+        "assert addr2 == addr; "
+        "logging.getLogger('auto.demo').info('auto-spawn-ok'); "
+        "assert c.flush(3000); "
+        f"Path({str(addr_file)!r}).write_text(addr, encoding='utf-8'); "
+        "assert fast_logd.close(3000)"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", helper],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "auto-spawn-ok" in app_log.read_text(encoding="utf-8")
+
+    spawned_addr = addr_file.read_text(encoding="utf-8").strip()
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline and _probe_endpoint(spawned_addr):
+        time.sleep(0.05)
+    assert not _probe_endpoint(spawned_addr), f"auto-spawned daemon still reachable at {spawned_addr}"

@@ -80,9 +80,31 @@ pip install "fast-logd[yaml]"
 
 ## 30-Second Quickstart
 
-### 1. Start the `fast-logd` daemon
+### 1. Start the `fast-logd` daemon (or let it auto-start!)
 
-**Option A — Unix Domain Socket (recommended on Linux / macOS & Docker `--network=host`, zero TCP ports used):**
+**Single-Terminal Dev & Single-Container Docker — `fast-logd run` (recommended, zero `entrypoint.sh`):**
+
+```bash
+fast-logd run --allowed-dir logs -- uvicorn app.main:app --workers 4 --no-access-log
+```
+
+`fast-logd run` automatically binds a short Unix Domain Socket on Linux/macOS (or `127.0.0.1:0` on Windows), injects `FAST_LOGD_ADDR` into the child process, forwards `SIGTERM` to the app on container stop, waits for workers to flush, and shuts down cleanly.
+
+**Zero-Setup Python Dev Mode — `auto_spawn=True`:**
+
+```python
+fast_logd.configure(
+    file="logs/app.log",
+    error_file="logs/error.log",
+    auto_spawn=True,  # spawns one shared daemon per log dir & stops when supervisor exits
+)
+```
+
+`auto_spawn=True` uses a cross-platform file lock so concurrent workers elect a single daemon, passes `--parent-pid` (using `multiprocessing.parent_process().pid` under `uvicorn --workers` / `--reload`) so the daemon exits automatically with your app, and is a no-op when no file sinks are configured (console-only stays daemon-free).
+
+**Standalone Daemon (multi-container Docker Compose / K8s Sidecar / shared host daemon):**
+
+- **Unix Domain Socket (Linux / macOS & Docker `--network=host`, zero TCP ports used):**
 
 ```bash
 fast-logd --socket /tmp/fast-logd.sock --output logs/default.log --allowed-dir logs
@@ -90,7 +112,7 @@ fast-logd --socket /tmp/fast-logd.sock --output logs/default.log --allowed-dir l
 # or: fast_logd.configure(addr="unix:///tmp/fast-logd.sock", file="logs/app.log")
 ```
 
-**Option B — Dynamic ephemeral port + `--addr-file` (cross-platform / Windows friendly, no hardcoded port):**
+- **Dynamic ephemeral port + `--addr-file` (cross-platform / Windows friendly, no hardcoded port):**
 
 ```bash
 fast-logd --bind 127.0.0.1:0 --addr-file logs/fast-logd.addr --output logs/default.log --allowed-dir logs
@@ -98,7 +120,7 @@ fast-logd --bind 127.0.0.1:0 --addr-file logs/fast-logd.addr --output logs/defau
 # or: fast_logd.configure(addr="file:logs/fast-logd.addr", file="logs/app.log")
 ```
 
-**Option C — Fixed loopback TCP (default for quick local tests & Docker bridge networks):**
+- **Fixed loopback TCP (default for quick local tests & Docker bridge networks):**
 
 ```bash
 fast-logd --bind 127.0.0.1:19527 --output logs/default.log --allowed-dir logs
@@ -319,6 +341,9 @@ print(fast_logd.stats())
 | `--flush-ms` | `50` | Periodic `BufWriter` flush interval (ms) |
 | `--flush-kb` | `64` | Immediate flush threshold (KiB) |
 | `--queue-capacity` | `4096` | Bounded batch channel capacity per file sink |
+| `--parent-pid` | *(none)* | Automatically shut down gracefully once the specified parent/supervisor PID exits |
+
+Subcommand: `fast-logd run [flags] -- <command...>` starts an embedded daemon, injects `FAST_LOGD_ADDR`, runs the child command with inherited stdio, forwards `SIGTERM` on Unix, and shuts down the daemon after the child exits so final logs are flushed.
 
 ---
 

@@ -80,9 +80,31 @@ pip install "fast-logd[yaml]"
 
 ## 30 秒快速上手
 
-### 1. 启动 `fast-logd` 守护进程
+### 1. 启动 `fast-logd` 守护进程（或开启单终端自动拉起）
 
-**方式 A — Unix Domain Socket（推荐用于 Linux / macOS 与 Docker `--network=host`，完全不占端口）：**
+**单终端开发 / 单容器 Docker — `fast-logd run`（推荐，无需写 `entrypoint.sh`）：**
+
+```bash
+fast-logd run --allowed-dir logs -- uvicorn app.main:app --workers 4 --no-access-log
+```
+
+`fast-logd run` 在 Linux/macOS 自动绑定短路径 Unix Domain Socket（Windows 自动使用 `127.0.0.1:0` 临时端口），自动向子进程注入 `FAST_LOGD_ADDR`，容器停止时先向业务进程转发 `SIGTERM` 等待日志刷完，再优雅刷盘退出守护进程。
+
+**Python 一行自动附加 — `auto_spawn=True`：**
+
+```python
+fast_logd.configure(
+    file="logs/app.log",
+    error_file="logs/error.log",
+    auto_spawn=True,  # 单终端开发直接启动即可，多个 Worker 共用同一守护进程且随主进程退出
+)
+```
+
+`auto_spawn=True` 通过跨平台文件锁保证多 Worker 只拉起一个守护进程，并自动传入 `--parent-pid`（在 `uvicorn --workers` / `--reload` 下会监听 supervisor 进程，热重载不中断守护进程，主进程退出时自动清理）；仅配置控制台输出时不会拉起守护进程。
+
+**独立守护进程模式（适合多容器 Compose / K8s Sidecar / 宿主机共享）：**
+
+- **Unix Domain Socket（推荐 Linux / macOS 与 Docker `--network=host`，完全不占端口）：**
 
 ```bash
 fast-logd --socket /tmp/fast-logd.sock --output logs/default.log --allowed-dir logs
@@ -90,7 +112,7 @@ fast-logd --socket /tmp/fast-logd.sock --output logs/default.log --allowed-dir l
 # 或代码中传参：fast_logd.configure(addr="unix:///tmp/fast-logd.sock", file="logs/app.log")
 ```
 
-**方式 B — 动态随机端口 + `--addr-file`（跨平台 / Windows 友好，无需写死端口）：**
+- **动态随机端口 + `--addr-file`（跨平台 / Windows 友好，无需写死端口）：**
 
 ```bash
 fast-logd --bind 127.0.0.1:0 --addr-file logs/fast-logd.addr --output logs/default.log --allowed-dir logs
@@ -98,7 +120,7 @@ fast-logd --bind 127.0.0.1:0 --addr-file logs/fast-logd.addr --output logs/defau
 # 或代码中传参：fast_logd.configure(addr="file:logs/fast-logd.addr", file="logs/app.log")
 ```
 
-**方式 C — 固定回环 TCP（适合本地开发或 Docker bridge 独立网络）：**
+- **固定回环 TCP（适合本地开发或 Docker bridge 独立网络）：**
 
 ```bash
 fast-logd --bind 127.0.0.1:19527 --output logs/default.log --allowed-dir logs
@@ -319,6 +341,9 @@ print(fast_logd.stats())
 | `--flush-ms` | `50` | `BufWriter` 定时刷盘间隔（毫秒） |
 | `--flush-kb` | `64` | 累计未刷盘字节数触发阈值（KiB） |
 | `--queue-capacity` | `4096` | 每个文件 Sink 接收队列容量（按 Batch 计） |
+| `--parent-pid` | 无 | 当指定父进程 / supervisor PID 退出后自动优雅刷盘退出 |
+
+子命令：`fast-logd run [参数] -- <命令...>` 自动启动内嵌守护进程、注入 `FAST_LOGD_ADDR`、透传标准输入输出，在 Linux/macOS 收到 `SIGTERM` 时先通知子进程退出并等待日志刷完，再优雅停止守护进程。
 
 ---
 
