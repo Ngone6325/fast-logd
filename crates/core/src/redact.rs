@@ -2,16 +2,45 @@ use std::borrow::Cow;
 
 use serde_json::Value;
 
+#[inline]
+fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n == 0 || haystack.len() < n {
+        return false;
+    }
+    let first = needle_lower[0];
+    let last_start = haystack.len() - n;
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1;
+            while j < n {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Check whether a field/header/JSON key matches any configured case-insensitive redaction needle.
 #[inline]
 pub fn key_matches_redact(key: &str, redact_keys_lower: &[String]) -> bool {
     if redact_keys_lower.is_empty() {
         return false;
     }
-    let lower = key.to_ascii_lowercase();
+    let hay = key.as_bytes();
     redact_keys_lower
         .iter()
-        .any(|needle| !needle.is_empty() && lower.contains(needle.as_str()))
+        .any(|needle| !needle.is_empty() && contains_ascii_icase(hay, needle.as_bytes()))
 }
 
 /// Recursively mask sensitive keys inside a `serde_json::Value` tree in place.
@@ -214,13 +243,21 @@ fn looks_like_form_urlencoded(s: &str) -> bool {
 }
 
 fn redact_form_urlencoded(s: &str, redact_keys_lower: &[String], mask: &str) -> String {
-    s.split('&')
-        .map(|part| match part.split_once('=') {
-            Some((k, _)) if key_matches_redact(k, redact_keys_lower) => format!("{k}={mask}"),
-            _ => part.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut out = String::with_capacity(s.len() + 16);
+    for (idx, part) in s.split('&').enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        match part.split_once('=') {
+            Some((k, _)) if key_matches_redact(k, redact_keys_lower) => {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(mask);
+            }
+            _ => out.push_str(part),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -79,18 +79,18 @@ pub type RawPairs = Vec<(Vec<u8>, Vec<u8>)>;
 pub struct EventLog {
     pub ts_millis: i64,
     pub levelno: u8,
-    pub levelname: String,
-    pub logger_name: String,
+    pub levelname: Cow<'static, str>,
+    pub logger_name: Cow<'static, str>,
     pub pid: u32,
     pub trace_id: String,
     pub message: String,
     pub fields: Vec<(String, FieldValue)>,
     pub include_fields_in_text: bool,
-    pub raw_pairs_groups: Vec<(String, RawPairs)>,
-    pub raw_payload_groups: Vec<(String, Vec<u8>, usize)>,
+    pub raw_pairs_groups: Vec<(Cow<'static, str>, RawPairs)>,
+    pub raw_payload_groups: Vec<(Cow<'static, str>, Vec<u8>, usize)>,
     pub redact_url_fields: Vec<String>,
-    pub redact_keys: Vec<String>,
-    pub redact_mask: String,
+    pub redact_keys: Arc<[String]>,
+    pub redact_mask: Arc<str>,
     pub exc_text: Option<String>,
 }
 
@@ -1680,7 +1680,7 @@ impl PreparedEvent {
             .iter()
             .map(|(k, v)| {
                 if key_matches_redact(k, &entry.redact_keys) {
-                    (k.clone(), FieldValue::Str(entry.redact_mask.clone()))
+                    (k.clone(), FieldValue::Str(entry.redact_mask.to_string()))
                 } else if !entry.redact_keys.is_empty()
                     && entry.redact_url_fields.iter().any(|uf| uf == k)
                 {
@@ -1711,7 +1711,7 @@ impl PreparedEvent {
             let mut out = Vec::with_capacity(masked.len() * 32);
             write_pairs_json_object(&masked, &mut out);
             let compact = String::from_utf8(out).unwrap_or_default();
-            pairs_groups.push((key.clone(), masked, compact));
+            pairs_groups.push((key.as_ref().to_string(), masked, compact));
         }
 
         let mut payload_groups = Vec::with_capacity(entry.raw_payload_groups.len());
@@ -1726,7 +1726,7 @@ impl PreparedEvent {
                 &entry.redact_mask,
             );
             let compact = processed.to_compact_string();
-            payload_groups.push((key.clone(), processed, compact));
+            payload_groups.push((key.as_ref().to_string(), processed, compact));
         }
 
         Self {
@@ -1981,8 +1981,8 @@ mod tests {
         let ev = EventLog {
             ts_millis: 1_766_000_000_123,
             levelno: 20,
-            levelname: "INFO".to_string(),
-            logger_name: "asgi.access".to_string(),
+            levelname: "INFO".into(),
+            logger_name: "asgi.access".into(),
             pid: 99,
             trace_id: "req-42".to_string(),
             message: "POST /login 200 1.50ms".to_string(),
@@ -2002,38 +2002,38 @@ mod tests {
             include_fields_in_text: false,
             raw_pairs_groups: vec![
                 (
-                    "headers".to_string(),
+                    "headers".into(),
                     vec![
                         (b"authorization".to_vec(), b"Bearer xyz".to_vec()),
                         (b"user-agent".to_vec(), b"pytest".to_vec()),
                     ],
                 ),
                 (
-                    "response_headers".to_string(),
+                    "response_headers".into(),
                     vec![(b"set-cookie".to_vec(), b"sid=secret".to_vec())],
                 ),
             ],
             raw_payload_groups: vec![
                 (
-                    "body".to_string(),
+                    "body".into(),
                     br#"{"user":"alice","password":"p@ss"}"#.to_vec(),
                     0,
                 ),
                 (
-                    "response_body".to_string(),
+                    "response_body".into(),
                     br#"{"ok":true,"access_token":"tok-999"}"#.to_vec(),
                     0,
                 ),
             ],
             redact_url_fields: vec!["url".to_string()],
-            redact_keys: vec![
+            redact_keys: Arc::from([
                 "authorization".to_string(),
                 "password".to_string(),
                 "api_key".to_string(),
                 "cookie".to_string(),
                 "token".to_string(),
-            ],
-            redact_mask: "******".to_string(),
+            ]),
+            redact_mask: Arc::from("******"),
             exc_text: None,
         };
         let prep = PreparedEvent::from_entry(&ev);

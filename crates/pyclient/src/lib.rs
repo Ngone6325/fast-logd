@@ -2,7 +2,7 @@ mod frame;
 
 use std::borrow::Cow;
 use std::sync::atomic::Ordering;
-use std::sync::RwLock;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use fast_logd_core::redact::{redact_json_bytes, redact_url_str};
@@ -14,9 +14,138 @@ use fast_logd_core::template::CompiledTemplate;
 use fast_logd_protocol::{RegisterSinkSpec, DEFAULT_SINK_ID};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use crate::frame::{caller_lineno, format_logging_message, read_contextvar_str};
+
+/// Skip `py.detach()` below this byte length so GIL release/reacquire does not exceed scan time.
+const REDACT_DETACH_THRESHOLD: usize = 512;
+
+static EMPTY_REDACT_KEYS: OnceLock<Arc<[String]>> = OnceLock::new();
+static DEFAULT_REDACT_MASK: OnceLock<Arc<str>> = OnceLock::new();
+
+#[inline]
+fn empty_redact_keys() -> Arc<[String]> {
+    Arc::clone(EMPTY_REDACT_KEYS.get_or_init(|| Arc::from([])))
+}
+
+#[inline]
+fn intern_mask(mask: &str) -> Arc<str> {
+    if mask == "******" {
+        Arc::clone(DEFAULT_REDACT_MASK.get_or_init(|| Arc::from("******")))
+    } else {
+        Arc::from(mask)
+    }
+}
+
+#[inline]
+fn normalize_redact_keys(keys: Vec<String>) -> Arc<[String]> {
+    let mut normalized: Vec<String> = keys
+        .into_iter()
+        .filter_map(|mut k| {
+            if k.is_empty() {
+                None
+            } else {
+                k.make_ascii_lowercase();
+                Some(k)
+            }
+        })
+        .collect();
+    if normalized.is_empty() {
+        empty_redact_keys()
+    } else {
+        normalized.shrink_to_fit();
+        Arc::from(normalized)
+    }
+}
+
+#[inline]
+fn intern_logger(name: &str) -> Cow<'static, str> {
+    match name {
+        "app" => Cow::Borrowed("app"),
+        "asgi.access" => Cow::Borrowed("asgi.access"),
+        "http.client" => Cow::Borrowed("http.client"),
+        "httpx" => Cow::Borrowed("httpx"),
+        "requests" => Cow::Borrowed("requests"),
+        "aiohttp" => Cow::Borrowed("aiohttp"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
+#[inline]
+fn intern_event_key(key: &str) -> Cow<'static, str> {
+    match key {
+        "headers" => Cow::Borrowed("headers"),
+        "body" => Cow::Borrowed("body"),
+        "request_headers" => Cow::Borrowed("request_headers"),
+        "response_headers" => Cow::Borrowed("response_headers"),
+        "request_body" => Cow::Borrowed("request_body"),
+        "response_body" => Cow::Borrowed("response_body"),
+        "metadata" => Cow::Borrowed("metadata"),
+        "payload" => Cow::Borrowed("payload"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
+
+/// Reusable, pre-lowercased sensitive-data redactor for zero-alloc repeated calls across threads.
+#[pyclass(frozen)]
+#[derive(Clone)]
+pub struct Redactor {
+    keys: Arc<[String]>,
+    mask: Arc<str>,
+}
+
+#[pymethods]
+impl Redactor {
+    #[new]
+    #[pyo3(signature = (keys, mask = "******"))]
+    fn new(keys: Vec<String>, mask: &str) -> Self {
+        Self {
+            keys: normalize_redact_keys(keys),
+            mask: intern_mask(mask),
+        }
+    }
+
+    #[getter]
+    fn keys(&self) -> Vec<String> {
+        self.keys.to_vec()
+    }
+
+    #[getter]
+    fn mask(&self) -> &str {
+        &self.mask
+    }
+
+    /// Redact URL userinfo passwords and sensitive query parameters using cached keys.
+    fn redact_url(&self, py: Python<'_>, url: &str) -> String {
+        if self.keys.is_empty() || url.is_empty() {
+            return url.to_string();
+        }
+        if url.len() < REDACT_DETACH_THRESHOLD {
+            redact_url_str(url, &self.keys, &self.mask)
+        } else {
+            let url_owned = url.to_string();
+            let keys = Arc::clone(&self.keys);
+            let mask = Arc::clone(&self.mask);
+            py.detach(|| redact_url_str(&url_owned, &keys, &mask))
+        }
+    }
+
+    /// Redact sensitive keys inside a JSON or form payload using cached keys.
+    fn redact_json(&self, py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResult<String> {
+        let raw = extract_bytes(payload)?;
+        if self.keys.is_empty() {
+            return Ok(String::from_utf8_lossy(&raw).into_owned());
+        }
+        if raw.len() < REDACT_DETACH_THRESHOLD {
+            Ok(redact_json_bytes(&raw, &self.keys, &self.mask))
+        } else {
+            let keys = Arc::clone(&self.keys);
+            let mask = Arc::clone(&self.mask);
+            Ok(py.detach(|| redact_json_bytes(&raw, &keys, &mask)))
+        }
+    }
+}
 
 #[inline]
 fn intern_level(level: &str) -> Cow<'static, str> {
@@ -39,7 +168,7 @@ fn next_trace_id() -> String {
 }
 
 /// Redact sensitive keys inside a JSON (or `k=v&...` form) payload using Rust (`serde_json`),
-/// releasing the GIL during processing.
+/// releasing the GIL for payloads at or above `REDACT_DETACH_THRESHOLD`.
 #[pyfunction]
 #[pyo3(signature = (payload, keys, mask = "******"))]
 fn redact_json(
@@ -49,28 +178,31 @@ fn redact_json(
     mask: &str,
 ) -> PyResult<String> {
     let raw = extract_bytes(payload)?;
-    let keys_lower: Vec<String> = keys
-        .into_iter()
-        .map(|k| k.to_ascii_lowercase())
-        .filter(|k| !k.is_empty())
-        .collect();
-    let mask_owned = mask.to_string();
-    Ok(py.detach(|| redact_json_bytes(&raw, &keys_lower, &mask_owned)))
+    let keys_lower = normalize_redact_keys(keys);
+    if raw.len() < REDACT_DETACH_THRESHOLD {
+        Ok(redact_json_bytes(&raw, &keys_lower, mask))
+    } else {
+        let mask_owned = mask.to_string();
+        Ok(py.detach(|| redact_json_bytes(&raw, &keys_lower, &mask_owned)))
+    }
 }
 
 /// Redact URL userinfo passwords and sensitive query parameters (`?api_key=...&token=...`) in Rust,
-/// releasing the GIL during processing.
+/// releasing the GIL for URLs at or above `REDACT_DETACH_THRESHOLD`.
 #[pyfunction]
 #[pyo3(signature = (url, keys, mask = "******"))]
 fn redact_url(py: Python<'_>, url: &str, keys: Vec<String>, mask: &str) -> String {
-    let url_owned = url.to_string();
-    let keys_lower: Vec<String> = keys
-        .into_iter()
-        .map(|k| k.to_ascii_lowercase())
-        .filter(|k| !k.is_empty())
-        .collect();
-    let mask_owned = mask.to_string();
-    py.detach(|| redact_url_str(&url_owned, &keys_lower, &mask_owned))
+    if url.is_empty() || keys.is_empty() {
+        return url.to_string();
+    }
+    let keys_lower = normalize_redact_keys(keys);
+    if url.len() < REDACT_DETACH_THRESHOLD {
+        redact_url_str(url, &keys_lower, mask)
+    } else {
+        let url_owned = url.to_string();
+        let mask_owned = mask.to_string();
+        py.detach(|| redact_url_str(&url_owned, &keys_lower, &mask_owned))
+    }
 }
 
 /// High-performance, GIL-free multi-sink async batch logging client for `fast-logd`.
@@ -81,6 +213,7 @@ fn redact_url(py: Python<'_>, url: &str, keys: Vec<String>, mask: &str) -> Strin
 pub struct LogClient {
     inner: AsyncBatchSender,
     trace_id_var: RwLock<Option<Py<PyAny>>>,
+    default_redact: RwLock<Option<Redactor>>,
 }
 
 #[pymethods]
@@ -117,7 +250,30 @@ impl LogClient {
         Ok(Self {
             inner,
             trace_id_var: RwLock::new(None),
+            default_redact: RwLock::new(None),
         })
+    }
+
+    /// Cache default pre-lowercased redaction keys and mask on this client so `emit_event()`
+    /// (when `redactor=None` and `redact_keys=None`) and `client.redact_url()` avoid per-call
+    /// allocation. Pass `keys=None` to clear the cached config.
+    #[pyo3(signature = (keys, mask = "******"))]
+    fn set_redact_config(&self, keys: Option<Vec<String>>, mask: &str) {
+        if let Ok(mut guard) = self.default_redact.write() {
+            *guard = keys.map(|k| Redactor::new(k, mask));
+        }
+    }
+
+    /// Redact URL userinfo and sensitive query params using this client's cached redact config.
+    fn redact_url(&self, py: Python<'_>, url: &str) -> String {
+        if url.is_empty() {
+            return String::new();
+        }
+        let cached = self.default_redact.read().ok().and_then(|g| g.clone());
+        match cached {
+            Some(red) => red.redact_url(py, url),
+            None => url.to_string(),
+        }
     }
 
     /// Bind a Python `contextvars.ContextVar` for direct C-API trace ID reads.
@@ -363,7 +519,8 @@ impl LogClient {
         max_payload_bytes_map = None,
         redact_url_fields = None,
         redact_keys = None,
-        redact_mask = "******",
+        redact_mask = None,
+        redactor = None,
         exc_text = None
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -387,7 +544,8 @@ impl LogClient {
         max_payload_bytes_map: Option<&Bound<'_, PyDict>>,
         redact_url_fields: Option<Vec<String>>,
         redact_keys: Option<Vec<String>>,
-        redact_mask: &str,
+        redact_mask: Option<&str>,
+        redactor: Option<&Redactor>,
         exc_text: Option<&str>,
     ) -> PyResult<bool> {
         if !self.inner.is_enabled(levelno, logger_name) {
@@ -406,7 +564,7 @@ impl LogClient {
         };
         if let Some(dict) = fields {
             for (k, v) in dict.iter() {
-                let key = k.extract::<String>()?;
+                let key = extract_py_str(&k)?;
                 let val = extract_field_value(&v)?;
                 field_vec.push((key, val));
             }
@@ -417,7 +575,7 @@ impl LogClient {
             if !raw_pairs_key.is_empty() {
                 let extracted = extract_raw_pairs(obj)?;
                 if !extracted.is_empty() {
-                    raw_pairs_groups.push((raw_pairs_key.to_string(), extracted));
+                    raw_pairs_groups.push((intern_event_key(raw_pairs_key), extracted));
                 }
             }
         }
@@ -426,13 +584,13 @@ impl LogClient {
                 if v.is_none() {
                     continue;
                 }
-                let key = k.extract::<String>()?;
+                let key = extract_py_str(&k)?;
                 if key.is_empty() {
                     continue;
                 }
                 let extracted = extract_raw_pairs(&v)?;
                 if !extracted.is_empty() {
-                    raw_pairs_groups.push((key, extracted));
+                    raw_pairs_groups.push((intern_event_key(&key), extracted));
                 }
             }
         }
@@ -443,7 +601,7 @@ impl LogClient {
                 if v.is_none() {
                     continue;
                 }
-                let key = k.extract::<String>()?;
+                let key = extract_py_str(&k)?;
                 let limit = v.extract::<usize>()?;
                 max_bytes_overrides.push((key, limit));
             }
@@ -459,7 +617,7 @@ impl LogClient {
                         .find(|(k, _)| k == raw_payload_key)
                         .map(|(_, limit)| *limit)
                         .unwrap_or(max_payload_bytes);
-                    raw_payload_groups.push((raw_payload_key.to_string(), extracted, cap));
+                    raw_payload_groups.push((intern_event_key(raw_payload_key), extracted, cap));
                 }
             }
         }
@@ -468,7 +626,7 @@ impl LogClient {
                 if v.is_none() {
                     continue;
                 }
-                let key = k.extract::<String>()?;
+                let key = extract_py_str(&k)?;
                 if key.is_empty() {
                     continue;
                 }
@@ -479,23 +637,40 @@ impl LogClient {
                         .find(|(ok, _)| ok == &key)
                         .map(|(_, limit)| *limit)
                         .unwrap_or(max_payload_bytes);
-                    raw_payload_groups.push((key, extracted, cap));
+                    raw_payload_groups.push((intern_event_key(&key), extracted, cap));
                 }
             }
         }
 
-        let normalized_keys = redact_keys
-            .unwrap_or_default()
-            .into_iter()
-            .map(|k| k.to_ascii_lowercase())
-            .filter(|k| !k.is_empty())
-            .collect();
+        let (resolved_keys, resolved_mask) = if let Some(red) = redactor {
+            (
+                Arc::clone(&red.keys),
+                redact_mask
+                    .map(intern_mask)
+                    .unwrap_or_else(|| Arc::clone(&red.mask)),
+            )
+        } else if let Some(keys) = redact_keys {
+            (
+                normalize_redact_keys(keys),
+                intern_mask(redact_mask.unwrap_or("******")),
+            )
+        } else if let Some(cached) = self.default_redact.read().ok().and_then(|g| g.clone()) {
+            (
+                cached.keys,
+                redact_mask.map(intern_mask).unwrap_or(cached.mask),
+            )
+        } else {
+            (
+                empty_redact_keys(),
+                intern_mask(redact_mask.unwrap_or("******")),
+            )
+        };
 
         let entry = EventLog {
             ts_millis: now_millis(),
             levelno,
-            levelname: levelname.to_string(),
-            logger_name: logger_name.to_string(),
+            levelname: intern_level(levelname),
+            logger_name: intern_logger(logger_name),
             pid: self.inner.current_pid(),
             trace_id: resolved_trace_id,
             message: message.to_string(),
@@ -504,8 +679,8 @@ impl LogClient {
             raw_pairs_groups,
             raw_payload_groups,
             redact_url_fields: redact_url_fields.unwrap_or_default(),
-            redact_keys: normalized_keys,
-            redact_mask: redact_mask.to_string(),
+            redact_keys: resolved_keys,
+            redact_mask: resolved_mask,
             exc_text: exc_text.map(str::to_string),
         };
         Ok(self.inner.try_enqueue_event(entry))
@@ -769,38 +944,63 @@ fn extract_raw_pairs(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(Vec<u8>, Vec<u8>)>
 }
 
 #[inline]
+fn extract_py_str(val: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(s) = val.cast::<PyString>() {
+        return Ok(s
+            .to_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|_| s.to_string_lossy().into_owned()));
+    }
+    val.extract::<String>()
+}
+
+#[inline]
 fn extract_bytes(val: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     if let Ok(b) = val.cast::<PyBytes>() {
         return Ok(b.as_bytes().to_vec());
     }
-    if let Ok(s) = val.extract::<String>() {
-        return Ok(s.into_bytes());
+    if let Ok(s) = val.cast::<PyString>() {
+        let out = s
+            .to_str()
+            .map(|st| st.as_bytes().to_vec())
+            .unwrap_or_else(|_| s.to_string_lossy().into_owned().into_bytes());
+        return Ok(out);
     }
-    Ok(val.str()?.to_string().into_bytes())
+    Ok(val.str()?.to_string_lossy().into_owned().into_bytes())
 }
 
+#[inline]
 fn extract_field_value(val: &Bound<'_, PyAny>) -> PyResult<FieldValue> {
     if val.is_none() {
         return Ok(FieldValue::Null);
     }
-    if val.is_instance_of::<PyBool>() {
-        return Ok(FieldValue::Bool(val.extract::<bool>()?));
+    if let Ok(s) = val.cast::<PyString>() {
+        let owned = s
+            .to_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|_| s.to_string_lossy().into_owned());
+        return Ok(FieldValue::Str(owned));
     }
-    if let Ok(i) = val.extract::<i64>() {
-        return Ok(FieldValue::Int(i));
+    // `PyBool` is a subclass of `PyInt`, so check `PyBool` strictly before `PyInt`.
+    if let Ok(b) = val.cast::<PyBool>() {
+        return Ok(FieldValue::Bool(b.is_true()));
     }
-    if let Ok(f) = val.extract::<f64>() {
-        return Ok(FieldValue::Float(f));
+    if val.is_instance_of::<PyInt>() {
+        if let Ok(i) = val.extract::<i64>() {
+            return Ok(FieldValue::Int(i));
+        }
+        return Ok(FieldValue::Str(val.str()?.to_string_lossy().into_owned()));
     }
-    if let Ok(s) = val.extract::<String>() {
-        return Ok(FieldValue::Str(s));
+    if let Ok(f) = val.cast::<PyFloat>() {
+        return Ok(FieldValue::Float(f.value()));
     }
-    Ok(FieldValue::Str(val.str()?.to_string()))
+    Ok(FieldValue::Str(val.str()?.to_string_lossy().into_owned()))
 }
 
 #[pymodule(gil_used = false)]
 fn _fast_logd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LogClient>()?;
+    m.add_class::<Redactor>()?;
     m.add_function(wrap_pyfunction!(next_trace_id, m)?)?;
     m.add_function(wrap_pyfunction!(redact_json, m)?)?;
     m.add_function(wrap_pyfunction!(redact_url, m)?)?;

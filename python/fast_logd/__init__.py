@@ -5,7 +5,7 @@ from __future__ import annotations
 import atexit
 from typing import Any, Callable
 
-from ._fast_logd import LogClient, next_trace_id, redact_json, redact_url
+from ._fast_logd import LogClient, Redactor, next_trace_id, redact_json, redact_url
 from .config import (
     TRACE_ID,
     FastLogger,
@@ -30,11 +30,12 @@ from .config import (
 
 from .daemon import default_auto_spawn_addr, ensure_daemon, find_daemon_binary
 
-__version__ = "0.8.1"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__",
     "LogClient",
+    "Redactor",
     "FastLogger",
     "InterceptHandler",
     "TRACE_ID",

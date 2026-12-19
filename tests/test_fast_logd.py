@@ -1201,3 +1201,79 @@ def test_log_client_structured_early_filter_fast_path(daemon: DaemonHandle) -> N
     assert "skip-noisy" not in text
     assert "skip-last-wins" not in text
     assert "keep-last-wins step=5" in text
+
+
+def test_redactor_and_client_default_redact_config(daemon: DaemonHandle) -> None:
+    """Reusable `Redactor` and `client.set_redact_config()` cache lowercased keys & masks."""
+    json_log = daemon.log_dir / "redactor.jsonl"
+    client = fast_logd.configure(addr=daemon.addr, console=False)
+    fast_logd.add_file(json_log, level="INFO", serialize=True)
+
+    red = fast_logd.Redactor(["API_Key", "Password", "Authorization", ""], mask="***")
+    assert red.keys == ["api_key", "password", "authorization"]
+    assert red.mask == "***"
+    assert (
+        red.redact_url("https://u:pw@api.example.com/v1?API_KEY=sk_1&ok=1")
+        == "https://u:***@api.example.com/v1?API_KEY=***&ok=1"
+    )
+    assert '"Password":"***"' in red.redact_json(b'{"user":"a","Password":"secret"}')
+
+    # Verify >= 512B detach branch produces identical output as short inline branch.
+    long_url = "https://api.example.com/v1?" + ("a=1&" * 160) + "api_key=long_secret"
+    assert len(long_url) >= 512
+    assert "long_secret" not in red.redact_url(long_url)
+    assert "api_key=***" in red.redact_url(long_url)
+    assert "long_secret" not in fast_logd.redact_url(long_url, ["API_KEY"], "***")
+
+    # 1) Explicit `redactor=` on `emit_event`.
+    assert client.emit_event(
+        20,
+        "INFO",
+        "http.client",
+        "explicit-redactor",
+        fields={"url": "https://ex.com?api_key=k1&ok=1", "ok": True, "n": 42, "f": 1.5, "nil": None},
+        raw_pairs=[(b"Authorization", b"Bearer secret")],
+        redact_url_fields=("url",),
+        redactor=red,
+    )
+
+    # 2) Cached client default config used when `redact_keys=None` and `redactor=None`.
+    client.set_redact_config(["Token", "Secret"], mask="###")
+    assert client.redact_url("https://ex.com?token=t99&a=1") == "https://ex.com?token=###&a=1"
+    assert client.emit_event(
+        20,
+        "INFO",
+        "http.client",
+        "default-config",
+        fields={"token": "t-secret", "url": "https://ex.com?secret=s1"},
+        redact_url_fields=("url",),
+    )
+
+    # 3) Explicit `redact_keys=[]` overrides client default config.
+    assert client.emit_event(
+        20,
+        "INFO",
+        "http.client",
+        "override-empty",
+        fields={"token": "visible-tok"},
+        redact_keys=[],
+    )
+
+    # Clearing default config restores no-redaction behavior.
+    client.set_redact_config(None)
+    assert client.redact_url("https://ex.com?token=t99") == "https://ex.com?token=t99"
+
+    assert client.flush(3000)
+    rows = {json.loads(line)["msg"]: json.loads(line) for line in json_log.read_text(encoding="utf-8").splitlines()}
+
+    r1 = rows["explicit-redactor"]
+    assert r1["url"] == "https://ex.com?api_key=***&ok=1"
+    assert r1["headers"]["Authorization"] == "***"
+    assert r1["ok"] is True and r1["n"] == 42 and r1["f"] == 1.5 and r1["nil"] is None
+
+    r2 = rows["default-config"]
+    assert r2["token"] == "###"
+    assert r2["url"] == "https://ex.com?secret=###"
+
+    r3 = rows["override-empty"]
+    assert r3["token"] == "visible-tok"
