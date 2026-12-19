@@ -68,6 +68,9 @@ pub struct RecordLog {
     pub exc_text: Option<String>,
 }
 
+/// Raw `(key_bytes, value_bytes)` pair list (e.g. HTTP headers or gRPC metadata).
+pub type RawPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// Generic off-GIL structured event supporting one or more raw key-value pair groups
 /// (e.g. request/response headers, gRPC metadata), one or more raw byte payloads
 /// (e.g. request/response JSON/form bodies), and URL/query field redaction completely off the GIL.
@@ -82,7 +85,7 @@ pub struct EventLog {
     pub message: String,
     pub fields: Vec<(String, FieldValue)>,
     pub include_fields_in_text: bool,
-    pub raw_pairs_groups: Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)>,
+    pub raw_pairs_groups: Vec<(String, RawPairs)>,
     pub raw_payload_groups: Vec<(String, Vec<u8>, usize)>,
     pub redact_url_fields: Vec<String>,
     pub redact_keys: Vec<String>,
@@ -1282,10 +1285,13 @@ pub fn format_record_json(entry: &RecordLog, buf: &mut Vec<u8>) {
     buf.extend_from_slice(b"}\n");
 }
 
+type PreparedPairsGroup = (String, Vec<(String, String)>, String);
+type PreparedPayloadGroup = (String, ProcessedPayload, String);
+
 struct PreparedEvent {
     fields: Vec<(String, FieldValue)>,
-    pairs_groups: Vec<(String, Vec<(String, String)>, String)>,
-    payload_groups: Vec<(String, ProcessedPayload, String)>,
+    pairs_groups: Vec<PreparedPairsGroup>,
+    payload_groups: Vec<PreparedPayloadGroup>,
 }
 
 impl PreparedEvent {
