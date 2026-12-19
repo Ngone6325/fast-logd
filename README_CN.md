@@ -222,7 +222,7 @@ uvicorn examples.fastapi_app:app --workers 4 --no-access-log
 默认开启 `clean_traceback=True`，自动折叠冗长的 ASGI 框架内部调用帧，聚焦业务代码栈帧（完整保留 Python 3.11+ `^^^^` 高亮与链式异常）：
 
 ```text
-2026-12-19 12:48:46.428 | ERROR    | trace=tx-case-2 | pid=13996 | demo.api:51 - request failed
+2026-12-19 12:48:46.428 | ERROR    | pid=13996 | trace=tx-case-2 | demo.api:51 - request failed
 Traceback (most recent call last):
   [... 4 framework frame(s) hidden ...]
   File "app/orders.py", line 74, in create_order

@@ -222,7 +222,7 @@ uvicorn examples.fastapi_app:app --workers 4 --no-access-log
 With `clean_traceback=True` (default), repetitive ASGI framework plumbing frames are collapsed while preserving your business stack frames and Python 3.11+ caret highlights:
 
 ```text
-2026-12-19 12:48:46.428 | ERROR    | trace=tx-case-2 | pid=13996 | demo.api:51 - request failed
+2026-12-19 12:48:46.428 | ERROR    | pid=13996 | trace=tx-case-2 | demo.api:51 - request failed
 Traceback (most recent call last):
   [... 4 framework frame(s) hidden ...]
   File "app/orders.py", line 74, in create_order

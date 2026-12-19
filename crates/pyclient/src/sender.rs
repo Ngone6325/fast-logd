@@ -1242,8 +1242,8 @@ pub fn format_structured_text(entry: &StructuredLog, colorize: bool, buf: &mut V
         } else {
             let _ = write!(
                 buf,
-                "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[36mtrace={}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
-                entry.level, entry.trace_id, entry.pid, entry.logger_name, entry.message
+                "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36mtrace={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
+                entry.level, entry.pid, entry.trace_id, entry.logger_name, entry.message
             );
         }
     } else if entry.trace_id.is_empty() {
@@ -1255,8 +1255,8 @@ pub fn format_structured_text(entry: &StructuredLog, colorize: bool, buf: &mut V
     } else {
         let _ = write!(
             buf,
-            "{ts} | {:<8} | trace={} | pid={} | {} - {}",
-            entry.level, entry.trace_id, entry.pid, entry.logger_name, entry.message
+            "{ts} | {:<8} | pid={} | trace={} | {} - {}",
+            entry.level, entry.pid, entry.trace_id, entry.logger_name, entry.message
         );
     }
     for (k, v) in &entry.fields {
@@ -1289,8 +1289,8 @@ pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) 
         let lc = level_ansi(entry.levelno);
         let _ = write!(
             buf,
-            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | ",
-            entry.levelname
+            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
+            entry.levelname, entry.pid
         );
         if !entry.trace_id.is_empty() {
             let _ = write!(buf, "\x1b[36mtrace={}\x1b[0m | ", entry.trace_id);
@@ -1298,29 +1298,25 @@ pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) 
         if entry.lineno > 0 {
             let _ = write!(
                 buf,
-                "\x1b[2mpid={}\x1b[0m | \x1b[36m{}:{}\x1b[0m - {lc}{msg}\x1b[0m",
-                entry.pid, entry.logger_name, entry.lineno
+                "\x1b[36m{}:{}\x1b[0m - {lc}{msg}\x1b[0m",
+                entry.logger_name, entry.lineno
             );
         } else {
             let _ = write!(
                 buf,
-                "\x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{msg}\x1b[0m",
-                entry.pid, entry.logger_name
+                "\x1b[36m{}\x1b[0m - {lc}{msg}\x1b[0m",
+                entry.logger_name
             );
         }
     } else {
-        let _ = write!(buf, "{ts} | {:<8} | ", entry.levelname);
+        let _ = write!(buf, "{ts} | {:<8} | pid={} | ", entry.levelname, entry.pid);
         if !entry.trace_id.is_empty() {
             let _ = write!(buf, "trace={} | ", entry.trace_id);
         }
         if entry.lineno > 0 {
-            let _ = write!(
-                buf,
-                "pid={} | {}:{} - {msg}",
-                entry.pid, entry.logger_name, entry.lineno
-            );
+            let _ = write!(buf, "{}:{} - {msg}", entry.logger_name, entry.lineno);
         } else {
-            let _ = write!(buf, "pid={} | {} - {msg}", entry.pid, entry.logger_name);
+            let _ = write!(buf, "{} - {msg}", entry.logger_name);
         }
     }
     if let Some(exc) = &entry.exc_text {
@@ -1483,27 +1479,23 @@ fn format_event_text(
         let lc = level_ansi(entry.levelno);
         let _ = write!(
             buf,
-            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | ",
-            entry.levelname
+            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
+            entry.levelname, entry.pid
         );
         if !entry.trace_id.is_empty() {
             let _ = write!(buf, "\x1b[36mtrace={}\x1b[0m | ", entry.trace_id);
         }
         let _ = write!(
             buf,
-            "\x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{display_msg}\x1b[0m",
-            entry.pid, entry.logger_name
+            "\x1b[36m{}\x1b[0m - {lc}{display_msg}\x1b[0m",
+            entry.logger_name
         );
     } else {
-        let _ = write!(buf, "{ts} | {:<8} | ", entry.levelname);
+        let _ = write!(buf, "{ts} | {:<8} | pid={} | ", entry.levelname, entry.pid);
         if !entry.trace_id.is_empty() {
             let _ = write!(buf, "trace={} | ", entry.trace_id);
         }
-        let _ = write!(
-            buf,
-            "pid={} | {} - {display_msg}",
-            entry.pid, entry.logger_name
-        );
+        let _ = write!(buf, "{} - {display_msg}", entry.logger_name);
     }
     if let Some(exc) = &entry.exc_text {
         if !exc.is_empty() {
@@ -1609,7 +1601,7 @@ mod tests {
         format_record_text(&entry, false, &mut plain);
         let plain_s = String::from_utf8(plain).unwrap();
         assert!(plain_s
-            .contains("| ERROR    | trace=tx-abc | pid=777 | app.api - boom\nValueError: bad\n"));
+            .contains("| ERROR    | pid=777 | trace=tx-abc | app.api - boom\nValueError: bad\n"));
         assert!(!plain_s.contains("app.api:0"));
         assert!(!plain_s.contains("\x1b["));
 
@@ -1617,7 +1609,7 @@ mod tests {
         format_record_text(&entry, true, &mut colored);
         let colored_s = String::from_utf8(colored).unwrap();
         assert!(colored_s.contains("\x1b[31m"));
-        assert!(colored_s.contains("trace=tx-abc"));
+        assert!(colored_s.contains("pid=777\x1b[0m | \x1b[36mtrace=tx-abc"));
     }
 
     #[test]
@@ -1751,7 +1743,8 @@ mod tests {
         let mut tbuf = Vec::new();
         format_event_text(&ev, &prep, false, &mut tbuf);
         let ts = String::from_utf8(tbuf).unwrap();
-        assert!(ts.contains("POST /login 200 1.50ms"));
+        assert!(ts
+            .contains("| INFO     | pid=99 | trace=req-42 | asgi.access - POST /login 200 1.50ms"));
         assert!(!ts.contains("Bearer xyz"));
         assert!(!ts.contains("p@ss"));
         assert!(!ts.contains("tok-999"));
