@@ -1,0 +1,306 @@
+# fast-logd
+
+**English** | [简体中文](README_CN.md)
+
+A **lock-free, single-writer Rust log aggregation daemon** paired with a **GIL-free PyO3 client** for multi-process Python applications (FastAPI, Gunicorn, Uvicorn, Granian, Celery, multiprocessing workers, and CLI tools).
+
+`fast-logd` drops directly into Python's standard `logging` module (or Loguru) with **zero code changes** to your existing `logging.getLogger(__name__).info(...)` calls.
+
+---
+
+## Why `fast-logd`?
+
+Multi-process Python logging hits two notorious production walls:
+
+1. **Multi-worker file lock contention & Windows rotation crashes** — Multiple workers writing and rotating the same `.log` file causes lock contention, interleaved lines, dropped logs, and `PermissionError` on Windows.
+2. **GIL & P99 latency spikes** — Standard `logging` (`findCaller`, `LogRecord` allocation, formatting, disk I/O) and Python-threaded sinks contend on the GIL and inflate web API P99 latency.
+
+`fast-logd` solves both by separating **ingestion** from **disk I/O**:
+
+```text
+Python Worker 1..N (PyO3 LogClient)
+  ├─ FastLogger ──────────► CPython C-API caller line & ContextVar trace ID (~50ns, bypasses LogRecord)
+  └─ Rust Background Thread (0 GIL)
+       └─ Per-sink level/prefix filter + precompiled format/JSONL + batch framing + auto-reconnect
+            │  Local TCP binary frames (127.0.0.1:19527)
+            ▼
+  [ fast-logd Single-Writer Daemon ]
+    ├─ Path-deduplicated exclusive writer thread per log file (0 file locks, 0 interleaved lines)
+    ├─ Safe size + daily/HH:MM rotation (closes handle before rename — Windows & Linux safe)
+    ├─ Dedicated async compression worker (gzip / zip / zstd) + age/count backup pruning
+    └─ --allowed-dir path whitelist + SYNC_ACK graceful flush confirmation
+```
+
+### Key Features
+
+- **Zero file locks, zero corrupted lines**: Every target `.log` file has one exclusive writer thread inside `fast-logd`, regardless of how many worker processes write to it.
+- **Exact line numbers at C-API speed**: `FastLogger` inspects `PyEval_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetLineNumber` and `PyContextVar_Get` directly in Rust.
+- **Pure Python API, zero config files required**: Configure in one line with `fast_logd.configure(...)` or add sinks dynamically with `add_file()` / `add_console()`. Optional YAML/dict loading is also available (`fast-logd[yaml]`).
+- **Pre-compiled Loguru-compatible formatting & ANSI colors**: Supports `{time:YYYY-MM-DD HH:mm:ss.SSS}`, `{level:<8}`, `{name}:{line}`, `{trace_id}`, `{pid}`, `{extra[key]}`, `<green>`/`<cyan>`/`<level>` tags (auto-stripped on file sinks), and `serialize=True` JSONL output.
+- **Safe rotation, async compression & retention**: Size (`"100 MB"`), daily/time (`"00:00"`), combined (`"100 MB, 00:00"`), async `gz` / `zip` / `zst` compression, and `"7 days"` / `"10 files"` retention pruning.
+- **Clean exception tracebacks**: Collapses noisy Starlette/FastAPI/Uvicorn internal frames into `[... N framework frame(s) hidden ...]` while preserving user frames and full chained exceptions (`clean_traceback=True`).
+- **Production guardrails**: Linux `fork()` auto-recovery, automatic exponential-backoff reconnect with sink re-registration, `ERROR`/`CRITICAL` fallback to `stderr` if the daemon is unreachable, and `--allowed-dir` directory whitelisting.
+- **Single-wheel distribution**: Each wheel bundles both the PyO3 extension and the native `fast-logd` binary — target machines do not need a Rust toolchain.
+
+---
+
+## Installation
+
+Each wheel includes the `fast-logd` daemon binary (installed into `.venv/bin/fast-logd` on Linux/macOS or `.venv\Scripts\fast-logd.exe` on Windows).
+
+```bash
+# Install from wheel (pip or uv)
+pip install fast-logd
+# or with uv
+uv pip install fast-logd
+
+# Optional: enable YAML config loader
+pip install "fast-logd[yaml]"
+```
+
+---
+
+## 30-Second Quickstart
+
+### 1. Start the `fast-logd` daemon
+
+```bash
+fast-logd --bind 127.0.0.1:19527 --output logs/default.log --allowed-dir logs
+```
+
+> **Note**: You do not need to list every `.log` file on the daemon CLI. Clients dynamically register each file sink and its rotation/compression rules over TCP (bounded by `--allowed-dir`).
+> If you only need non-blocking colored console logging (`console=True` without file sinks), you don't even need to start the daemon — zero sockets are opened.
+
+### 2. Configure in pure Python (no YAML required)
+
+```python
+import logging
+import fast_logd
+
+fast_logd.configure(
+    file="logs/app.log",
+    error_file="logs/error.log",
+    console=True,
+    level="INFO",
+    colorize=True,
+    rotation="100 MB, 00:00",
+    retention="7 days",
+    compression="gz",
+)
+
+# Existing standard library logging works unchanged with exact line numbers!
+logger = logging.getLogger("app.orders")
+logger.info("order created: id=%d", 1001)
+
+# Optional: propagate a trace ID across async tasks / threads
+with fast_logd.trace_context() as trace_id:
+    logger.info("charging card")
+    fast_logd.get_client().info("payment_ok", order_id=1001, amount=99.5)
+
+fast_logd.close()
+```
+
+---
+
+## Usage Recipes
+
+### Multi-Sink Programmatic Setup
+
+```python
+import fast_logd
+
+fast_logd.configure(console=False)
+
+# 1) Non-blocking colored stdout
+fast_logd.add_console(level="INFO", colorize=True, filters=["sqlalchemy.engine"])
+
+# 2) Rotating text log with custom template
+fast_logd.add_file(
+    "logs/app.log",
+    level="INFO",
+    rotation="100 MB, 00:00",
+    retention="7 days",
+    compression="gz",
+    format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {trace_id} | {name}:{line} - {message}",
+    filters=["uvicorn.access"],
+)
+
+# 3) Separate ERROR log with zip compression
+fast_logd.add_file("logs/error.log", level="ERROR", rotation="00:00", retention="30 days", compression="zip")
+
+# 4) Structured JSONL for ELK / Loki / Vector
+fast_logd.add_file("logs/events.jsonl", level="INFO", serialize=True, compression="zst")
+```
+
+### Multi-Worker FastAPI Integration
+
+```python
+import logging
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+import fast_logd
+
+logger = logging.getLogger("api.orders")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    fast_logd.configure(
+        file="logs/api.log",
+        error_file="logs/api_error.log",
+        rotation="100 MB, 00:00",
+        retention="7 days",
+        compression="gz",
+        filters=["uvicorn.access"],
+    )
+    yield
+    fast_logd.close(2000)
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def attach_trace_id(request: Request, call_next):
+    tid = request.headers.get("x-request-id") or fast_logd.next_trace_id()
+    with fast_logd.trace_context(tid):
+        response = await call_next(request)
+        response.headers["x-request-id"] = tid
+        return response
+
+
+@app.get("/orders/{order_id}")
+async def get_order(order_id: int):
+    logger.info("fetched order_id=%d", order_id)
+    return {"order_id": order_id, "trace_id": fast_logd.get_trace_id()}
+```
+
+Run with multiple workers without file-lock contention:
+
+```bash
+uvicorn examples.fastapi_app:app --workers 4 --no-access-log
+```
+
+### Clean Exception Tracebacks
+
+With `clean_traceback=True` (default), repetitive ASGI framework plumbing frames are collapsed while preserving your business stack frames and Python 3.11+ caret highlights:
+
+```text
+2026-12-19 12:48:46.428 | ERROR    | trace=tx-case-2 | pid=13996 | demo.api:51 - request failed
+Traceback (most recent call last):
+  [... 4 framework frame(s) hidden ...]
+  File "app/orders.py", line 74, in create_order
+    raise ValueError("insufficient stock: sku=A001")
+ValueError: insufficient stock: sku=A001
+```
+
+Pass `clean_traceback=False` to `configure()` if you ever want full uncollapsed frames.
+
+### Optional YAML / Dict Configuration
+
+Config files are completely optional. If your team prefers declarative YAML (`pip install "fast-logd[yaml]"`):
+
+```yaml
+# logging.yaml
+service_name: order-service
+
+daemon:
+  addr: ${FAST_LOGD_ADDR:-127.0.0.1:19527}
+  flush_ms: 10
+  clean_traceback: true
+
+sinks:
+  - target: stdout
+    level: INFO
+    colorize: true
+  - target: logs/${service_name}.log
+    level: INFO
+    rotation: "100 MB, 00:00"
+    retention: "7 days"
+    compression: gz
+  - target: logs/${service_name}_error.log
+    level: ERROR
+    compression: zip
+```
+
+```python
+import fast_logd
+
+fast_logd.configure_from_yaml("logging.yaml")
+```
+
+### Drop-in Zero-Lock Loguru Sink
+
+```python
+import fast_logd
+from loguru import logger
+
+fast_logd.install_loguru_sink("127.0.0.1:19527")
+logger.info("routed through fast-logd with zero file lock contention")
+```
+
+### Runtime Metrics
+
+Expose `fast_logd.stats()` to Prometheus or health checks:
+
+```python
+print(fast_logd.stats())
+# {
+#   'enqueued': 10000,
+#   'filtered': 2500,
+#   'dropped': 0,
+#   'sent_batches': 84,
+#   'sent_bytes': 1420800,
+#   'reconnects': 0,
+#   'send_errors': 0,
+#   'stderr_fallbacks': 0,
+# }
+```
+
+---
+
+## Daemon CLI Reference (`fast-logd`)
+
+| Flag | Default | Description |
+|---|---|---|
+| `--bind` | `127.0.0.1:19527` | Local TCP listen address (keep bound to loopback) |
+| `-o, --output` | `logs/app.log` | Default output path for `sink_id=0` |
+| `--allowed-dir` | *(unrestricted)* | Allowed directory whitelist for client-registered file sinks (repeatable; **recommended in production**) |
+| `--max-size-mb` | `50` | Default sink size rotation threshold in MiB (`0` disables) |
+| `--rotate-daily` | `false` | Enable daily rotation on default sink |
+| `--rotate-at` | *(none)* | Local daily rotation time on default sink (e.g. `"00:00"`, `"04:00"`) |
+| `--max-backups` | `7` | Max rotated backup files to retain on default sink |
+| `--retention-days` | `0` | Max backup age in days (`0` disables age pruning) |
+| `--backup-naming` | `date` | `date` (`app.2026-12-19.log`) or `number` (`app.log.1`) |
+| `--compression` | `none` | Async post-rotation compression: `none` / `gz` / `zip` / `zst` |
+| `--flush-ms` | `50` | Periodic `BufWriter` flush interval (ms) |
+| `--flush-kb` | `64` | Immediate flush threshold (KiB) |
+| `--queue-capacity` | `4096` | Bounded batch channel capacity per file sink |
+
+---
+
+## Building from Source & Running Tests
+
+Requirements: Rust toolchain (`1.85+`) and Python `3.10–3.15` (`uv` / `maturin` / `pytest`).
+
+```bash
+# 1. Run Rust linter & unit tests
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p fast-logd-protocol -p fast-logd
+
+# 2. Build daemon + release wheels (Linux / macOS)
+bash scripts/build_wheels.sh 3.12
+
+# 2b. Build daemon + release wheels (Windows PowerShell)
+powershell -ExecutionPolicy Bypass -File .\scripts\build_wheels.ps1
+
+# 3. Install built wheel and run Python integration test suite
+uv pip install --force-reinstall dist/fast_logd-*.whl
+pytest -v
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

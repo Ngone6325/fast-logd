@@ -1,0 +1,502 @@
+mod frame;
+mod router;
+mod sender;
+mod template;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use fast_logd_protocol::{RegisterSinkSpec, DEFAULT_SINK_ID};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyTuple};
+
+use crate::frame::{caller_lineno, format_logging_message, read_contextvar_str};
+use crate::router::{parse_level_name, FormatStyle, SinkTarget};
+use crate::sender::{
+    now_millis, AsyncBatchSender, FieldValue, RecordLog, SenderConfig, StructuredLog,
+};
+use crate::template::CompiledTemplate;
+
+static TRACE_PREFIX: OnceLock<String> = OnceLock::new();
+static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_trace_hex() -> String {
+    let prefix = TRACE_PREFIX.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id();
+        format!("{pid:08x}{:08x}", (nanos ^ (nanos >> 32)) as u32)
+    });
+    let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}{seq:016x}")
+}
+
+/// Generate a 32-char unique hex trace ID using a process-unique prefix + atomic counter.
+#[pyfunction]
+fn next_trace_id() -> String {
+    next_trace_hex()
+}
+
+/// High-performance, GIL-free multi-sink async batch logging client for `fast-logd`.
+#[pyclass]
+pub struct LogClient {
+    inner: AsyncBatchSender,
+    trace_id_var: RwLock<Option<Py<PyAny>>>,
+}
+
+#[pymethods]
+impl LogClient {
+    #[new]
+    #[pyo3(signature = (
+        addr = "127.0.0.1:19527",
+        queue_capacity = 32768,
+        batch_bytes = 32768,
+        flush_ms = 10,
+        connect_timeout_ms = 500,
+        fallback_stderr_on_error = true
+    ))]
+    fn new(
+        addr: &str,
+        queue_capacity: usize,
+        batch_bytes: usize,
+        flush_ms: u64,
+        connect_timeout_ms: u64,
+        fallback_stderr_on_error: bool,
+    ) -> PyResult<Self> {
+        let config = SenderConfig {
+            addr: addr.to_string(),
+            queue_capacity,
+            batch_bytes,
+            flush_interval: Duration::from_millis(flush_ms.max(1)),
+            connect_timeout: Duration::from_millis(connect_timeout_ms.max(10)),
+            fallback_stderr_on_error,
+        };
+        let inner = AsyncBatchSender::spawn(config).map_err(|e| {
+            PyRuntimeError::new_err(format!("failed to start fast-logd sender: {e}"))
+        })?;
+
+        Ok(Self {
+            inner,
+            trace_id_var: RwLock::new(None),
+        })
+    }
+
+    /// Bind a Python `contextvars.ContextVar` for direct C-API trace ID reads.
+    fn set_trace_id_var(&self, ctx_var: Option<Py<PyAny>>) {
+        if let Ok(mut guard) = self.trace_id_var.write() {
+            *guard = ctx_var;
+        }
+    }
+
+    /// Register a file sink handled exclusively by `fast-logd` with rotation, async compression,
+    /// retention pruning, and optional precompiled Loguru-compatible custom `format` template.
+    #[pyo3(signature = (
+        path,
+        level = "INFO",
+        filters = None,
+        max_file_size = 0,
+        rotate_daily = false,
+        rotate_at = None,
+        max_backups = 7,
+        retention_days = 0,
+        backup_naming = "date",
+        compression = "",
+        serialize = false,
+        format = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn add_file_sink(
+        &self,
+        path: &str,
+        level: &str,
+        filters: Option<Vec<String>>,
+        max_file_size: u64,
+        rotate_daily: bool,
+        rotate_at: Option<String>,
+        max_backups: usize,
+        retention_days: u64,
+        backup_naming: &str,
+        compression: &str,
+        serialize: bool,
+        format: Option<&str>,
+    ) -> u16 {
+        let min_level = parse_level_name(level);
+        let style = if serialize {
+            FormatStyle::Json
+        } else {
+            FormatStyle::Text
+        };
+        let template = if !serialize {
+            format.map(|f| CompiledTemplate::compile(f, false))
+        } else {
+            None
+        };
+        let spec = RegisterSinkSpec {
+            sink_id: 0,
+            path: path.to_string(),
+            max_file_size,
+            rotate_daily: rotate_daily || rotate_at.is_some(),
+            rotate_at,
+            max_backups,
+            retention_days,
+            backup_naming: backup_naming.to_string(),
+            compression: compression.to_string(),
+        };
+        self.inner.add_sink(
+            SinkTarget::DaemonFile(spec),
+            min_level,
+            filters.unwrap_or_default(),
+            style,
+            false,
+            template,
+        )
+    }
+
+    /// Register a batched non-blocking console sink (`"stdout"` or `"stderr"`) with optional
+    /// precompiled Loguru `format` template and ANSI `colorize`.
+    #[pyo3(signature = (
+        stream = "stdout",
+        level = "INFO",
+        filters = None,
+        serialize = false,
+        format = None,
+        colorize = false
+    ))]
+    fn add_console_sink(
+        &self,
+        stream: &str,
+        level: &str,
+        filters: Option<Vec<String>>,
+        serialize: bool,
+        format: Option<&str>,
+        colorize: bool,
+    ) -> PyResult<u16> {
+        let target = match stream.to_ascii_lowercase().as_str() {
+            "stdout" | "sys.stdout" => SinkTarget::Stdout,
+            "stderr" | "sys.stderr" => SinkTarget::Stderr,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid console stream '{other}', expected 'stdout' or 'stderr'"
+                )));
+            }
+        };
+        let min_level = parse_level_name(level);
+        let style = if serialize {
+            FormatStyle::Json
+        } else {
+            FormatStyle::Text
+        };
+        let template = if !serialize {
+            format.map(|f| CompiledTemplate::compile(f, colorize))
+        } else {
+            None
+        };
+        Ok(self.inner.add_sink(
+            target,
+            min_level,
+            filters.unwrap_or_default(),
+            style,
+            colorize,
+            template,
+        ))
+    }
+
+    fn min_level(&self) -> u8 {
+        self.inner.min_level()
+    }
+
+    fn is_enabled(&self, levelno: u8, logger_name: &str) -> bool {
+        self.inner.is_enabled(levelno, logger_name)
+    }
+
+    #[pyo3(signature = (message, sink_id = DEFAULT_SINK_ID))]
+    fn send_raw(&self, message: &str, sink_id: u16) -> bool {
+        self.inner.try_enqueue_raw(sink_id, message.to_string())
+    }
+
+    /// Ultra-fast C-API stdlib logging entry point used by `FastLogger`.
+    #[pyo3(signature = (
+        levelno,
+        levelname,
+        logger_name,
+        msg,
+        args = None,
+        trace_id = None,
+        exc_text = None,
+        skip_frames = 1
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fast(
+        &self,
+        py: Python<'_>,
+        levelno: u8,
+        levelname: &str,
+        logger_name: &str,
+        msg: &Bound<'_, PyAny>,
+        args: Option<&Bound<'_, PyTuple>>,
+        trace_id: Option<&str>,
+        exc_text: Option<&str>,
+        skip_frames: usize,
+    ) -> PyResult<bool> {
+        if !self.inner.is_enabled(levelno, logger_name) {
+            self.inner.stats().filtered.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+
+        let lineno = caller_lineno(py, skip_frames);
+        let message = format_logging_message(py, msg, args)?;
+        let resolved_trace_id = match trace_id {
+            Some(t) => t.to_string(),
+            None => self
+                .trace_id_var
+                .read()
+                .ok()
+                .map(|g| read_contextvar_str(py, g.as_ref()))
+                .unwrap_or_default(),
+        };
+
+        let entry = RecordLog {
+            ts_millis: now_millis(),
+            levelno,
+            levelname: levelname.to_string(),
+            logger_name: logger_name.to_string(),
+            lineno,
+            pid: self.inner.current_pid(),
+            trace_id: resolved_trace_id,
+            message,
+            exc_text: exc_text.map(str::to_string),
+        };
+        Ok(self.inner.try_enqueue_record(entry))
+    }
+
+    #[pyo3(signature = (
+        levelno,
+        levelname,
+        logger_name,
+        lineno,
+        message,
+        trace_id = "",
+        exc_text = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_record(
+        &self,
+        levelno: u8,
+        levelname: &str,
+        logger_name: &str,
+        lineno: u32,
+        message: &str,
+        trace_id: &str,
+        exc_text: Option<&str>,
+    ) -> bool {
+        if !self.inner.is_enabled(levelno, logger_name) {
+            self.inner.stats().filtered.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let entry = RecordLog {
+            ts_millis: now_millis(),
+            levelno,
+            levelname: levelname.to_string(),
+            logger_name: logger_name.to_string(),
+            lineno,
+            pid: self.inner.current_pid(),
+            trace_id: trace_id.to_string(),
+            message: message.to_string(),
+            exc_text: exc_text.map(str::to_string),
+        };
+        self.inner.try_enqueue_record(entry)
+    }
+
+    #[pyo3(signature = (level, message, **kwargs))]
+    fn log(
+        &self,
+        py: Python<'_>,
+        level: &str,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, level, message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
+    fn debug(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "DEBUG", message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
+    fn info(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "INFO", message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
+    fn warning(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "WARNING", message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
+    fn error(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "ERROR", message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
+    fn critical(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "CRITICAL", message, kwargs)
+    }
+
+    #[pyo3(signature = (timeout_ms = 2000))]
+    fn flush(&self, py: Python<'_>, timeout_ms: u64) -> bool {
+        py.detach(|| self.inner.flush(Duration::from_millis(timeout_ms)))
+    }
+
+    #[pyo3(signature = (timeout_ms = 2000))]
+    fn close(&self, py: Python<'_>, timeout_ms: u64) -> bool {
+        py.detach(|| self.inner.close(Duration::from_millis(timeout_ms)))
+    }
+
+    fn stats(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let s = self.inner.stats();
+        let dict = PyDict::new(py);
+        dict.set_item("enqueued", s.enqueued.load(Ordering::Relaxed))?;
+        dict.set_item("filtered", s.filtered.load(Ordering::Relaxed))?;
+        dict.set_item("dropped", s.dropped.load(Ordering::Relaxed))?;
+        dict.set_item("sent_batches", s.sent_batches.load(Ordering::Relaxed))?;
+        dict.set_item("sent_bytes", s.sent_bytes.load(Ordering::Relaxed))?;
+        dict.set_item("reconnects", s.reconnects.load(Ordering::Relaxed))?;
+        dict.set_item("send_errors", s.send_errors.load(Ordering::Relaxed))?;
+        dict.set_item(
+            "stderr_fallbacks",
+            s.stderr_fallbacks.load(Ordering::Relaxed),
+        )?;
+        Ok(dict.unbind())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close(py, 2000);
+        false
+    }
+}
+
+impl LogClient {
+    fn enqueue_structured(
+        &self,
+        py: Python<'_>,
+        level: &str,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        let levelno = parse_level_name(level);
+        let mut fields = match kwargs {
+            Some(dict) => Vec::with_capacity(dict.len()),
+            None => Vec::new(),
+        };
+        let mut trace_id: Option<String> = None;
+        let mut logger_name = "app".to_string();
+
+        if let Some(dict) = kwargs {
+            for (k, v) in dict.iter() {
+                let key = k.extract::<String>()?;
+                if key == "trace_id" || key == "uid" {
+                    if let Ok(s) = v.extract::<String>() {
+                        trace_id = Some(s);
+                        continue;
+                    }
+                } else if key == "logger_name" || key == "logger" {
+                    if let Ok(s) = v.extract::<String>() {
+                        logger_name = s;
+                        continue;
+                    }
+                }
+                let val = extract_field_value(&v)?;
+                fields.push((key, val));
+            }
+        }
+
+        let resolved_trace_id = match trace_id {
+            Some(t) => t,
+            None => self
+                .trace_id_var
+                .read()
+                .ok()
+                .map(|g| read_contextvar_str(py, g.as_ref()))
+                .unwrap_or_default(),
+        };
+
+        let entry = StructuredLog {
+            ts_millis: now_millis(),
+            levelno,
+            level: level.to_string(),
+            logger_name,
+            pid: self.inner.current_pid(),
+            trace_id: resolved_trace_id,
+            message: message.to_string(),
+            fields,
+        };
+        Ok(self.inner.try_enqueue_structured(entry))
+    }
+}
+
+fn extract_field_value(val: &Bound<'_, PyAny>) -> PyResult<FieldValue> {
+    if val.is_none() {
+        return Ok(FieldValue::Null);
+    }
+    if val.is_instance_of::<PyBool>() {
+        return Ok(FieldValue::Bool(val.extract::<bool>()?));
+    }
+    if let Ok(i) = val.extract::<i64>() {
+        return Ok(FieldValue::Int(i));
+    }
+    if let Ok(f) = val.extract::<f64>() {
+        return Ok(FieldValue::Float(f));
+    }
+    if let Ok(s) = val.extract::<String>() {
+        return Ok(FieldValue::Str(s));
+    }
+    Ok(FieldValue::Str(val.str()?.to_string()))
+}
+
+#[pymodule]
+fn _fast_logd(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<LogClient>()?;
+    m.add_function(wrap_pyfunction!(next_trace_id, m)?)?;
+    Ok(())
+}

@@ -1,0 +1,306 @@
+# fast-logd
+
+[English](README.md) | **简体中文**
+
+面向多进程 Python 应用（FastAPI、Gunicorn、Uvicorn、Granian、Celery、`multiprocessing` 及 CLI 工具）的 **无文件锁、单写多 Sink Rust 日志聚合守护进程 + PyO3 脱 GIL 异步客户端**。
+
+无需修改业务代码里现有的 `logging.getLogger(__name__).info(...)` 写法，也无需强制编写任何配置文件，一行纯 Python 代码即可接入。
+
+---
+
+## 为什么做 `fast-logd`？
+
+Python 多进程服务打日志在生产环境有两个经典痛点：
+
+1. **多 Worker 写同一日志文件的文件锁争抢与 Windows 轮转报错**：多进程同时写、切分同一个 `.log` 文件极易出现锁竞争、日志行交错、丢行，在 Windows 下按大小/按天轮转更是直接报 `PermissionError`。
+2. **GIL 争抢拖垮 P99 延迟**：Python 标准库 `logging`（`findCaller` 扫栈、`LogRecord` 创建、字符串格式化、磁盘 I/O）在主线程抢占 GIL，高并发下显著拉高接口 P99/P99.9 延迟。
+
+`fast-logd` 将 **日志采集** 与 **磁盘落盘** 彻底解耦：
+
+```text
+Python Worker 1..N (PyO3 LogClient)
+  ├─ FastLogger ──────────► CPython C-API 直读精确行号与 ContextVar trace_id（~50ns，绕过 LogRecord）
+  └─ Rust 后台线程（0 GIL）
+       └─ Per-Sink 级别/前缀过滤 + 预编译模板/JSONL + 攒批发送 + 断线重连重注册
+            │  本地 TCP 二进制帧 (127.0.0.1:19527)
+            ▼
+  [ fast-logd 单写日志聚合守护进程 ]
+    ├─ 按规范化路径去重：每个日志文件全局唯一独占 Single-Writer 线程（0 文件锁、0 行交错）
+    ├─ 安全轮转：按大小 + 按天/定点 HH:MM（先关闭句柄再重命名，Windows / Linux 均无冲突）
+    ├─ 独立后台压缩线程：异步 gzip / zip / zstd 压缩 + 按天数/个数自动清理历史备份
+    └─ --allowed-dir 路径白名单保护 + SYNC_ACK 优雅退出落盘确认
+```
+
+### 核心特性
+
+- **零文件锁、零乱行**：无论启动多少个 Worker，每个 `.log` 文件在 `fast-logd` 进程内只由唯一写线程顺序落盘。
+- **精确行号 + 高性能**：通过 CPython C-API（`PyEval_GetFrame` / `PyFrame_GetBack` / `PyFrame_GetLineNumber` / `PyContextVar_Get`）直接在 Rust 侧读取调用行号与上下文 `trace_id`。
+- **纯 Python 极简配置，不强制任何 YAML**：一行 `fast_logd.configure(...)` 或动态 `add_file()` / `add_console()` 即可使用；如需配置文件，也提供完全可选的通用 YAML / dict 加载器（`fast-logd[yaml]`）。
+- **自定义模板与彩色控制台**：内置预编译 Loguru 兼容 `format` 模板（支持 `{time:...}`、`{level:<8}`、`{name}:{line}`、`{trace_id}`、`{pid}`、`{extra[key]}` 与 `<green>`/`<cyan>`/`<level>` 标签，文件自动去色），同时支持 `serialize=True` 输出标准 JSONL。
+- **安全轮转、异步压缩与保留策略**：支持 `"100 MB"`、`"00:00"`、`"100 MB, 00:00"` 组合轮转，独立后台线程异步 `gz` / `zip` / `zst` 压缩，支持 `"7 days"` / `"10 files"` 自动清理。
+- **干净的异常堆栈**：默认自动折叠 Starlette / FastAPI / Uvicorn 等 ASGI 内部框架帧为 `[... N framework frame(s) hidden ...]`，突出业务代码栈帧且保留链式异常（可通过 `clean_traceback=False` 关闭）。
+- **生产级容错**：Linux `fork()` 后自动重建后台线程并重注册全部 Sink；守护进程重启自动指数退避重连；守护进程短暂不可达时 `ERROR`/`CRITICAL` 自动降级输出到 `stderr` 防止核心报错丢失。
+- **单 Wheel 开箱即用**：每个 `.whl` 均内置 PyO3 扩展与原生 `fast-logd` 可执行文件，目标机器**无需安装 Rust**。
+
+---
+
+## 安装
+
+安装后，`fast-logd` 守护进程可执行文件会自动安装到虚拟环境脚本目录（Linux/macOS 为 `.venv/bin/fast-logd`，Windows 为 `.venv\Scripts\fast-logd.exe`）：
+
+```bash
+# 使用 pip 或 uv 安装
+pip install fast-logd
+# 或
+uv pip install fast-logd
+
+# 可选：需要从 YAML 文件加载配置时再安装 pyyaml
+pip install "fast-logd[yaml]"
+```
+
+---
+
+## 30 秒快速上手
+
+### 1. 启动 `fast-logd` 守护进程
+
+```bash
+fast-logd --bind 127.0.0.1:19527 --output logs/default.log --allowed-dir logs
+```
+
+> **提示**：不需要在命令行逐个声明所有业务 `.log` 文件——客户端连接时会自动向 `fast-logd` 注册每个文件的路径、轮转与压缩策略（受 `--allowed-dir` 白名单保护）。
+> 如果你只需要非阻塞彩色控制台输出（仅 `console=True`、不写文件），甚至**无需启动守护进程**，不会建立任何网络连接。
+
+### 2. 纯 Python 一行接入（无需 YAML）
+
+```python
+import logging
+import fast_logd
+
+fast_logd.configure(
+    file="logs/app.log",
+    error_file="logs/error.log",
+    console=True,
+    level="INFO",
+    colorize=True,
+    rotation="100 MB, 00:00",
+    retention="7 days",
+    compression="gz",
+)
+
+# 业务代码和第三方库的 stdlib logging 一行都不用改，自带精确行号！
+logger = logging.getLogger("app.orders")
+logger.info("order created: id=%d", 1001)
+
+# 可选：在异步协程或线程作用域内自动透传 trace_id
+with fast_logd.trace_context() as trace_id:
+    logger.info("charging card")
+    fast_logd.get_client().info("payment_ok", order_id=1001, amount=99.5)
+
+fast_logd.close()
+```
+
+---
+
+## 常见用法
+
+### 编程式多 Sink 组合
+
+```python
+import fast_logd
+
+fast_logd.configure(console=False)
+
+# 1) 非阻塞彩色控制台
+fast_logd.add_console(level="INFO", colorize=True, filters=["sqlalchemy.engine"])
+
+# 2) 按大小 + 午夜轮转的业务主日志（自定义模板）
+fast_logd.add_file(
+    "logs/app.log",
+    level="INFO",
+    rotation="100 MB, 00:00",
+    retention="7 days",
+    compression="gz",
+    format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {trace_id} | {name}:{line} - {message}",
+    filters=["uvicorn.access"],
+)
+
+# 3) 独立 ERROR 错误日志（zip 压缩，保留 30 天）
+fast_logd.add_file("logs/error.log", level="ERROR", rotation="00:00", retention="30 days", compression="zip")
+
+# 4) 结构化 JSONL 日志（方便 ELK / Loki / Vector 采集）
+fast_logd.add_file("logs/events.jsonl", level="INFO", serialize=True, compression="zst")
+```
+
+### 多 Worker FastAPI 集成
+
+```python
+import logging
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+import fast_logd
+
+logger = logging.getLogger("api.orders")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    fast_logd.configure(
+        file="logs/api.log",
+        error_file="logs/api_error.log",
+        rotation="100 MB, 00:00",
+        retention="7 days",
+        compression="gz",
+        filters=["uvicorn.access"],
+    )
+    yield
+    fast_logd.close(2000)
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def attach_trace_id(request: Request, call_next):
+    tid = request.headers.get("x-request-id") or fast_logd.next_trace_id()
+    with fast_logd.trace_context(tid):
+        response = await call_next(request)
+        response.headers["x-request-id"] = tid
+        return response
+
+
+@app.get("/orders/{order_id}")
+async def get_order(order_id: int):
+    logger.info("fetched order_id=%d", order_id)
+    return {"order_id": order_id, "trace_id": fast_logd.get_trace_id()}
+```
+
+多 Worker 直接启动，零文件锁竞争：
+
+```bash
+uvicorn examples.fastapi_app:app --workers 4 --no-access-log
+```
+
+### 干净的异常堆栈折叠
+
+默认开启 `clean_traceback=True`，自动折叠冗长的 ASGI 框架内部调用帧，聚焦业务代码栈帧（完整保留 Python 3.11+ `^^^^` 高亮与链式异常）：
+
+```text
+2026-12-19 12:48:46.428 | ERROR    | trace=tx-case-2 | pid=13996 | demo.api:51 - request failed
+Traceback (most recent call last):
+  [... 4 framework frame(s) hidden ...]
+  File "app/orders.py", line 74, in create_order
+    raise ValueError("insufficient stock: sku=A001")
+ValueError: insufficient stock: sku=A001
+```
+
+如需保留完整原生堆栈，在 `configure(clean_traceback=False)` 关闭即可。
+
+### 可选 YAML / Dict 配置加载
+
+配置文件完全可选。若偏好通过通用 YAML 管理多 Sink（需安装 `pip install "fast-logd[yaml]"`）：
+
+```yaml
+# logging.yaml
+service_name: order-service
+
+daemon:
+  addr: ${FAST_LOGD_ADDR:-127.0.0.1:19527}
+  flush_ms: 10
+  clean_traceback: true
+
+sinks:
+  - target: stdout
+    level: INFO
+    colorize: true
+  - target: logs/${service_name}.log
+    level: INFO
+    rotation: "100 MB, 00:00"
+    retention: "7 days"
+    compression: gz
+  - target: logs/${service_name}_error.log
+    level: ERROR
+    compression: zip
+```
+
+```python
+import fast_logd
+
+fast_logd.configure_from_yaml("logging.yaml")
+```
+
+### 一行替换 Loguru 写盘（零文件锁）
+
+```python
+import fast_logd
+from loguru import logger
+
+fast_logd.install_loguru_sink("127.0.0.1:19527")
+logger.info("routed through fast-logd with zero file lock contention")
+```
+
+### 运行时监控指标
+
+通过 `fast_logd.stats()` 获取实时计数器，方便接入 Prometheus / 健康检查：
+
+```python
+print(fast_logd.stats())
+# {
+#   'enqueued': 10000,         # 成功入队条数
+#   'filtered': 2500,          # 被级别/filters 快速过滤条数
+#   'dropped': 0,              # 队列满丢弃数（正常应为 0）
+#   'sent_batches': 84,        # 发送批次数
+#   'sent_bytes': 1420800,     # 发送字节数
+#   'reconnects': 0,           # 断线重连次数
+#   'send_errors': 0,          # 发送失败次数
+#   'stderr_fallbacks': 0,     # 断连/满队列时 ERROR 降级写 stderr 次数
+# }
+```
+
+---
+
+## `fast-logd` 守护进程命令行参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--bind` | `127.0.0.1:19527` | 本地监听地址（建议仅绑定回环地址） |
+| `-o, --output` | `logs/app.log` | 默认 `sink_id=0` 兜底输出文件 |
+| `--allowed-dir` | 无（不限制） | 允许客户端动态注册写入的目录白名单（可重复传多个，**生产强烈建议开启**） |
+| `--max-size-mb` | `50` | 默认 sink 按大小轮转阈值（MiB，`0` 表示关闭） |
+| `--rotate-daily` | `false` | 默认 sink 开启每日轮转 |
+| `--rotate-at` | 无 | 默认 sink 每日定点轮转时间，如 `"00:00"`、`"04:00"` |
+| `--max-backups` | `7` | 默认 sink 最多保留备份个数 |
+| `--retention-days` | `0` | 默认 sink 备份最大保留天数（`0` 表示不按天清理） |
+| `--backup-naming` | `date` | `date`（`app.2026-12-19.log`）或 `number`（`app.log.1`） |
+| `--compression` | `none` | 轮转后异步压缩格式：`none` / `gz` / `zip` / `zst` |
+| `--flush-ms` | `50` | `BufWriter` 定时刷盘间隔（毫秒） |
+| `--flush-kb` | `64` | 累计未刷盘字节数触发阈值（KiB） |
+| `--queue-capacity` | `4096` | 每个文件 Sink 接收队列容量（按 Batch 计） |
+
+---
+
+## 从源码编译与运行测试
+
+需要 Rust 工具链（`1.85+`）与 Python `3.10–3.15`（`uv` / `maturin` / `pytest`）：
+
+```bash
+# 1. 运行 Rust 代码检查与单元测试
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test -p fast-logd-protocol -p fast-logd
+
+# 2. 编译守护进程并打包 release wheel（Linux / macOS）
+bash scripts/build_wheels.sh 3.12
+
+# 2b. 编译守护进程并打包 release wheel（Windows PowerShell）
+powershell -ExecutionPolicy Bypass -File .\scripts\build_wheels.ps1
+
+# 3. 安装 wheel 并运行 Python 端到端测试套件
+uv pip install --force-reinstall dist/fast_logd-*.whl
+pytest -v
+```
+
+---
+
+## 开源协议
+
+MIT License，详见 [LICENSE](LICENSE)。

@@ -1,0 +1,333 @@
+from __future__ import annotations
+
+import gzip
+import inspect
+import json
+import logging
+import multiprocessing
+import subprocess
+import sys
+import time
+import types
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+import fast_logd
+
+if TYPE_CHECKING:
+    from conftest import DaemonHandle
+
+
+def _mp_worker(worker_id: int, addr: str, log_path: str, count: int) -> None:
+    fast_logd.configure(addr=addr, console=False, file=log_path, level="INFO")
+    lg = logging.getLogger(f"mp.worker.{worker_id}")
+    for seq in range(count):
+        lg.info("worker=%d seq=%d marker=END", worker_id, seq)
+    fast_logd.close(5000)
+
+
+def test_parse_rotation_and_retention_helpers() -> None:
+    assert fast_logd.parse_rotation("100 MB") == (100 * 1024 * 1024, False, None)
+    assert fast_logd.parse_rotation("00:00") == (0, True, "00:00")
+    assert fast_logd.parse_rotation("daily") == (0, True, "00:00")
+    assert fast_logd.parse_rotation("50 MB, 04:30") == (50 * 1024 * 1024, True, "04:30")
+    assert fast_logd.parse_rotation(None) == (0, False, None)
+
+    assert fast_logd.parse_retention("7 days") == (0, 7)
+    assert fast_logd.parse_retention("2 weeks") == (0, 14)
+    assert fast_logd.parse_retention("10 files") == (10, 0)
+    assert fast_logd.parse_retention(5) == (5, 0)
+
+
+def test_pure_python_configure_exact_lineno_and_level_routing(daemon: DaemonHandle) -> None:
+    app_log = daemon.log_dir / "app.log"
+    err_log = daemon.log_dir / "error.log"
+
+    client = fast_logd.configure(
+        addr=daemon.addr,
+        console=False,
+        file=app_log,
+        error_file=err_log,
+        level="INFO",
+    )
+
+    lg = logging.getLogger("test.exact")
+    lg.debug("should be filtered out")
+
+    expected_info_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+    lg.info("order=%d status=%s", 42, "created")
+
+    expected_dict_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+    lg.warning("user=%(user)s quota=%(q)d", {"user": "alice", "q": 95})
+
+    expected_err_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+    lg.error("payment failed: code=%d", 502)
+
+    assert client.flush(3000)
+    st = client.stats()
+    assert st["dropped"] == 0
+    assert st["send_errors"] == 0
+
+    app_text = app_log.read_text(encoding="utf-8")
+    err_text = err_log.read_text(encoding="utf-8")
+
+    assert "should be filtered out" not in app_text
+    assert f"test.exact:{expected_info_line} - order=42 status=created" in app_text
+    assert f"test.exact:{expected_dict_line} - user=alice quota=95" in app_text
+    assert f"test.exact:{expected_err_line} - payment failed: code=502" in app_text
+    # Default format omits `trace=` cleanly when no trace ID is bound.
+    assert "trace=" not in app_text
+
+    assert "order=42" not in err_text
+    assert f"test.exact:{expected_err_line} - payment failed: code=502" in err_text
+
+
+def test_dynamic_add_file_filters_jsonl_and_custom_template(daemon: DaemonHandle) -> None:
+    app_log = daemon.log_dir / "filtered.log"
+    jsonl_log = daemon.log_dir / "structured.jsonl"
+
+    client = fast_logd.configure(addr=daemon.addr, console=False)
+    fast_logd.add_file(
+        app_log,
+        level="INFO",
+        filters=["noisy.sql"],
+        format="{time:HH:mm:ss} | {level:<7} | {name}:{line} | {trace_id} | {message}",
+    )
+    fast_logd.add_file(jsonl_log, level="DEBUG", serialize=True)
+
+    noisy = logging.getLogger("noisy.sql.Engine")
+    biz = logging.getLogger("biz.checkout")
+
+    noisy.info("SELECT 1")
+    biz.debug("verbose debug event")
+    with fast_logd.trace_context("req-777"):
+        biz.info("checkout ok")
+        client.info("metric_recorded", latency_ms=12.5, ok=True)
+
+    assert fast_logd.flush(3000)
+
+    filtered_text = app_log.read_text(encoding="utf-8")
+    assert "SELECT 1" not in filtered_text
+    assert "verbose debug event" not in filtered_text
+    assert "biz.checkout:" in filtered_text
+    assert "| req-777 | checkout ok" in filtered_text
+
+    json_lines = [json.loads(line) for line in jsonl_log.read_text(encoding="utf-8").splitlines()]
+    msgs = {row["msg"]: row for row in json_lines}
+    assert "SELECT 1" in msgs
+    assert "verbose debug event" in msgs
+    assert msgs["checkout ok"]["trace_id"] == "req-777"
+    assert msgs["metric_recorded"]["trace_id"] == "req-777"
+    assert msgs["metric_recorded"]["latency_ms"] == 12.5
+    assert msgs["metric_recorded"]["ok"] is True
+
+
+def test_trace_context_propagation_and_reset(daemon: DaemonHandle) -> None:
+    log_file = daemon.log_dir / "trace.log"
+    fast_logd.configure(addr=daemon.addr, console=False, file=log_file, level="INFO")
+    lg = logging.getLogger("trace.demo")
+
+    lg.info("before")
+    with fast_logd.trace_context("trace-alpha") as tid:
+        assert tid == "trace-alpha"
+        assert fast_logd.get_trace_id() == "trace-alpha"
+        lg.info("inside")
+    assert fast_logd.get_trace_id() == ""
+    lg.info("after")
+
+    assert fast_logd.flush(3000)
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert "trace=" not in lines[0]
+    assert "trace=trace-alpha" in lines[1]
+    assert "trace=" not in lines[2]
+
+
+def test_rotation_async_gzip_compression_and_retention(daemon: DaemonHandle) -> None:
+    rot_log = daemon.log_dir / "rotating.log"
+    fast_logd.configure(
+        addr=daemon.addr,
+        console=False,
+        file=rot_log,
+        level="INFO",
+        rotation="512 B",
+        retention="2 files",
+        compression="gz",
+        backup_naming="date",
+        batch_bytes=256,
+    )
+    lg = logging.getLogger("rot.test")
+    for batch in range(6):
+        for i in range(6):
+            lg.info("rotation-payload-%02d-%02d %s", batch, i, "X" * 40)
+        assert fast_logd.flush(3000)
+
+    # Allow background compression + retention thread to finish post-rotate jobs.
+    deadline = time.monotonic() + 5.0
+    gz_files: list[Path] = []
+    while time.monotonic() < deadline:
+        gz_files = sorted(daemon.log_dir.glob("rotating.*.log.gz"))
+        uncompressed_backups = list(daemon.log_dir.glob("rotating.*.log"))
+        if len(gz_files) == 2 and not uncompressed_backups:
+            break
+        time.sleep(0.05)
+
+    assert rot_log.exists()
+    assert len(gz_files) == 2
+    content = gzip.decompress(gz_files[0].read_bytes()).decode("utf-8")
+    assert "rotation-payload-" in content
+
+
+def test_multiprocess_zero_lock_integrity(daemon: DaemonHandle) -> None:
+    mp_log = daemon.log_dir / "multiprocess.log"
+    workers = 4
+    per_worker = 250
+
+    ctx = multiprocessing.get_context("spawn")
+    procs = [
+        ctx.Process(target=_mp_worker, args=(w, daemon.addr, str(mp_log), per_worker))
+        for w in range(workers)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+
+    lines = mp_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == workers * per_worker
+    for line in lines:
+        assert "marker=END" in line
+        assert line.endswith("marker=END")
+
+
+def test_traceback_collapsing_and_chained_exceptions(daemon: DaemonHandle) -> None:
+    err_log = daemon.log_dir / "exc.log"
+    fast_logd.configure(
+        addr=daemon.addr,
+        console=False,
+        file=err_log,
+        level="ERROR",
+        clean_traceback=True,
+    )
+
+    # 1. Synthetic framework frames collapsed when user frame exists.
+    def user_boom() -> None:
+        raise ValueError("invalid sku")
+
+    fw_ns: dict[str, object] = {"user_boom": user_boom}
+    exec(
+        compile("def dispatch():\n    user_boom()\n", "/site-packages/starlette/routing.py", "exec"),
+        fw_ns,
+    )
+    fw_dispatch = fw_ns["dispatch"]
+    assert isinstance(fw_dispatch, types.FunctionType)
+
+    try:
+        fw_dispatch()
+    except ValueError as exc:
+        clean_tb = fast_logd.format_exc_info(exc, clean_traceback=True)
+        full_tb = fast_logd.format_exc_info(exc, clean_traceback=False)
+        assert clean_tb is not None and full_tb is not None
+        assert "framework frame(s) hidden" in clean_tb
+        assert "in user_boom" in clean_tb
+        assert "starlette/routing.py" not in clean_tb
+        assert "starlette/routing.py" in full_tb
+
+        logging.getLogger("exc.api").exception("failed handling request\n")
+
+    # 2. Chained exceptions remain intact without losing root cause.
+    try:
+        try:
+            raise KeyError("missing_key")
+        except KeyError as inner:
+            raise RuntimeError("outer_error") from inner
+    except RuntimeError as outer:
+        chained = fast_logd.format_exc_info(outer, clean_traceback=True)
+        assert chained is not None
+        assert "KeyError: 'missing_key'" in chained
+        assert "The above exception was the direct cause" in chained
+        assert "RuntimeError: outer_error" in chained
+
+    assert fast_logd.flush(3000)
+    logged = err_log.read_text(encoding="utf-8")
+    assert "failed handling request\nTraceback (most recent call last):" in logged
+    assert "failed handling request\n\nTraceback" not in logged
+    assert "framework frame(s) hidden" in logged
+    assert "ValueError: invalid sku" in logged
+
+
+def test_optional_dict_and_yaml_config(daemon: DaemonHandle, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TEST_LOG_SVC", "billing")
+    yaml_path = tmp_path / "logging.yaml"
+    yaml_path.write_text(
+        f"""
+service_name: ${{TEST_LOG_SVC:-fallback}}
+daemon:
+  addr: {daemon.addr}
+  flush_ms: 10
+sinks:
+  - target: logs/${{service_name}}.log
+    level: INFO
+    rotation: "10 MB"
+    retention: "5 files"
+  - target: logs/${{service_name}}_err.log
+    level: ERROR
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    fast_logd.configure_from_yaml(yaml_path, base_dir=tmp_path)
+    lg = logging.getLogger("yaml.test")
+    lg.info("yaml info ok")
+    lg.error("yaml error ok")
+    assert fast_logd.flush(3000)
+
+    assert "yaml info ok" in (daemon.log_dir / "billing.log").read_text(encoding="utf-8")
+    assert "yaml error ok" in (daemon.log_dir / "billing_err.log").read_text(encoding="utf-8")
+    assert "yaml info ok" not in (daemon.log_dir / "billing_err.log").read_text(encoding="utf-8")
+
+
+def test_pure_console_mode_without_daemon() -> None:
+    code = """
+import logging
+import fast_logd
+
+client = fast_logd.configure(
+    addr="127.0.0.1:1",
+    console=True,
+    colorize=True,
+    level="INFO",
+)
+with fast_logd.trace_context("console-trace"):
+    logging.getLogger("cli.app").info("pure console works")
+assert client.flush(2000)
+st = client.stats()
+assert st["send_errors"] == 0, st
+client.close(2000)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "pure console works" in proc.stdout
+    assert "trace=console-trace" in proc.stdout
+    assert "\x1b[" in proc.stdout
+
+
+def test_daemon_allowed_dir_blocks_escape(daemon: DaemonHandle, tmp_path: Path) -> None:
+    escaped = tmp_path / "outside.log"
+    client = fast_logd.create_client(addr=daemon.addr, flush_ms=10, register_atexit=False)
+    try:
+        client.add_file_sink(path=escaped.as_posix(), level="INFO")
+        client.info("should be rejected by daemon")
+        assert client.flush(1000) is False
+        assert not escaped.exists()
+    finally:
+        client.close(1000)

@@ -1,0 +1,1142 @@
+use std::collections::HashMap;
+use std::io::{self, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, Local, SecondsFormat};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
+use fast_logd_protocol::{
+    read_frame, write_batch_frame, write_frame, write_register_sink_frame, RegisterSinkSpec,
+    DEFAULT_SINK_ID, FRAME_SYNC_ACK, FRAME_SYNC_REQ,
+};
+
+use crate::router::{FilterIndex, FormatStyle, SinkRule, SinkTarget};
+use crate::template::{CompiledTemplate, RenderContext};
+
+/// Lightweight Rust representation of structured log field values extracted from Python kwargs.
+#[derive(Debug, Clone)]
+pub enum FieldValue {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Null,
+}
+
+impl FieldValue {
+    fn to_display_string(&self) -> String {
+        match self {
+            Self::Str(s) => s.clone(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => f.to_string(),
+            Self::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            Self::Null => "null".to_string(),
+        }
+    }
+}
+
+/// Structured log event from `client.info(...)` / `client.error(...)`.
+#[derive(Debug, Clone)]
+pub struct StructuredLog {
+    pub ts_millis: i64,
+    pub levelno: u8,
+    pub level: String,
+    pub logger_name: String,
+    pub pid: u32,
+    pub trace_id: String,
+    pub message: String,
+    pub fields: Vec<(String, FieldValue)>,
+}
+
+/// Intercepted standard-library `logging.LogRecord` event (formatted completely off the GIL).
+#[derive(Debug, Clone)]
+pub struct RecordLog {
+    pub ts_millis: i64,
+    pub levelno: u8,
+    pub levelname: String,
+    pub logger_name: String,
+    pub lineno: u32,
+    pub pid: u32,
+    pub trace_id: String,
+    pub message: String,
+    pub exc_text: Option<String>,
+}
+
+/// Internal commands sent over the lock-free bounded channel to the Rust sender thread.
+pub enum ClientMsg {
+    RawLine { sink_id: u16, line: String },
+    Structured(StructuredLog),
+    Record(RecordLog),
+    AddSink(SinkRule),
+    Flush(Sender<bool>),
+    Shutdown(Sender<bool>),
+}
+
+/// Configuration for the PyO3 client's background batch sender.
+#[derive(Debug, Clone)]
+pub struct SenderConfig {
+    pub addr: String,
+    pub queue_capacity: usize,
+    pub batch_bytes: usize,
+    pub flush_interval: Duration,
+    pub connect_timeout: Duration,
+    pub fallback_stderr_on_error: bool,
+}
+
+impl Default for SenderConfig {
+    fn default() -> Self {
+        Self {
+            addr: fast_logd_protocol::DEFAULT_ADDR.to_string(),
+            queue_capacity: 32_768,
+            batch_bytes: 32 * 1024,
+            flush_interval: Duration::from_millis(10),
+            connect_timeout: Duration::from_millis(500),
+            fallback_stderr_on_error: true,
+        }
+    }
+}
+
+/// Atomic runtime metrics exposed to Python via `client.stats()`.
+#[derive(Debug, Default)]
+pub struct ClientStats {
+    pub enqueued: AtomicU64,
+    pub filtered: AtomicU64,
+    pub dropped: AtomicU64,
+    pub sent_batches: AtomicU64,
+    pub sent_bytes: AtomicU64,
+    pub reconnects: AtomicU64,
+    pub send_errors: AtomicU64,
+    pub stderr_fallbacks: AtomicU64,
+}
+
+struct SenderRuntime {
+    tx: Sender<ClientMsg>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Non-blocking, GIL-free async batch log sender backed by a dedicated pure-Rust thread.
+///
+/// Automatically detects Linux `fork()` via `owner_pid` check and respawns a healthy background
+/// thread in the child process, replaying all registered sinks seamlessly.
+pub struct AsyncBatchSender {
+    config: SenderConfig,
+    owner_pid: AtomicU32,
+    runtime: RwLock<SenderRuntime>,
+    stats: Arc<ClientStats>,
+    filter_index: Arc<FilterIndex>,
+    next_sink_id: AtomicU16,
+}
+
+impl AsyncBatchSender {
+    pub fn spawn(config: SenderConfig) -> io::Result<Self> {
+        let stats = Arc::new(ClientStats::default());
+        let rt = spawn_runtime(config.clone(), Arc::clone(&stats), Vec::new())?;
+
+        Ok(Self {
+            config,
+            owner_pid: AtomicU32::new(std::process::id()),
+            runtime: RwLock::new(rt),
+            stats,
+            filter_index: Arc::new(FilterIndex::default()),
+            next_sink_id: AtomicU16::new(1),
+        })
+    }
+
+    /// Return current process ID, automatically re-spawning the Rust background thread after `fork()`.
+    #[inline]
+    pub fn current_pid(&self) -> u32 {
+        let pid = std::process::id();
+        if self.owner_pid.load(Ordering::Relaxed) != pid {
+            self.reinit_after_fork(pid);
+        }
+        pid
+    }
+
+    #[cold]
+    fn reinit_after_fork(&self, new_pid: u32) {
+        if let Ok(mut rt) = self.runtime.write() {
+            if self.owner_pid.load(Ordering::Relaxed) == new_pid {
+                return;
+            }
+            // Drop the defunct parent JoinHandle without joining across fork boundary.
+            rt.handle = None;
+            let rules = self.filter_index.snapshot_rules();
+            if let Ok(new_rt) = spawn_runtime(self.config.clone(), Arc::clone(&self.stats), rules) {
+                *rt = new_rt;
+                self.owner_pid.store(new_pid, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn add_sink(
+        &self,
+        target: SinkTarget,
+        min_level: u8,
+        filters: Vec<String>,
+        format: FormatStyle,
+        colorize: bool,
+        template: Option<CompiledTemplate>,
+    ) -> u16 {
+        let _ = self.current_pid();
+        let sink_id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
+        let target = match target {
+            SinkTarget::DaemonFile(mut spec) => {
+                spec.sink_id = sink_id;
+                SinkTarget::DaemonFile(spec)
+            }
+            other => other,
+        };
+        let rule = SinkRule::new(
+            sink_id, target, min_level, filters, format, colorize, template,
+        );
+        self.filter_index.add_rule(rule.clone());
+        if let Ok(rt) = self.runtime.read() {
+            let _ = rt.tx.send(ClientMsg::AddSink(rule));
+        }
+        sink_id
+    }
+
+    #[inline]
+    pub fn min_level(&self) -> u8 {
+        self.filter_index.min_level()
+    }
+
+    #[inline]
+    pub fn is_enabled(&self, levelno: u8, logger_name: &str) -> bool {
+        self.filter_index.accepts_any(levelno, logger_name)
+    }
+
+    #[inline]
+    pub fn try_enqueue_raw(&self, sink_id: u16, line: String) -> bool {
+        let _ = self.current_pid();
+        self.try_send(ClientMsg::RawLine { sink_id, line }, 20)
+    }
+
+    #[inline]
+    pub fn try_enqueue_structured(&self, entry: StructuredLog) -> bool {
+        let _ = self.current_pid();
+        if !self
+            .filter_index
+            .accepts_any(entry.levelno, &entry.logger_name)
+        {
+            self.stats.filtered.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let levelno = entry.levelno;
+        self.try_send(ClientMsg::Structured(entry), levelno)
+    }
+
+    #[inline]
+    pub fn try_enqueue_record(&self, entry: RecordLog) -> bool {
+        let _ = self.current_pid();
+        let levelno = entry.levelno;
+        self.try_send(ClientMsg::Record(entry), levelno)
+    }
+
+    #[inline]
+    fn try_send(&self, msg: ClientMsg, levelno: u8) -> bool {
+        let res = match self.runtime.read() {
+            Ok(rt) => rt.tx.try_send(msg),
+            Err(_) => return false,
+        };
+        match res {
+            Ok(()) => {
+                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(TrySendError::Full(rejected)) | Err(TrySendError::Disconnected(rejected)) => {
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                if self.config.fallback_stderr_on_error && levelno >= 40 {
+                    self.emit_error_fallback(&rejected);
+                }
+                false
+            }
+        }
+    }
+
+    #[cold]
+    fn emit_error_fallback(&self, msg: &ClientMsg) {
+        let mut buf = Vec::with_capacity(256);
+        match msg {
+            ClientMsg::Record(e) => format_record_text(e, false, &mut buf),
+            ClientMsg::Structured(e) => format_structured_text(e, false, &mut buf),
+            ClientMsg::RawLine { line, .. } => append_raw_line(line, &mut buf),
+            _ => return,
+        }
+        if !buf.is_empty() {
+            let mut err = io::stderr().lock();
+            let _ = err.write_all(&buf);
+            let _ = err.flush();
+            self.stats.stderr_fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let _ = self.current_pid();
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        let sent = match self.runtime.read() {
+            Ok(rt) => rt
+                .tx
+                .send_timeout(ClientMsg::Flush(ack_tx), timeout)
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !sent {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    pub fn close(&self, timeout: Duration) -> bool {
+        if self.owner_pid.load(Ordering::Relaxed) != std::process::id() {
+            return true;
+        }
+        let (ack_tx, ack_rx) = crossbeam_channel::bounded(1);
+        let ok = if let Ok(rt) = self.runtime.read() {
+            if rt
+                .tx
+                .send_timeout(ClientMsg::Shutdown(ack_tx), timeout)
+                .is_ok()
+            {
+                ack_rx.recv_timeout(timeout).unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if let Ok(mut rt) = self.runtime.write() {
+            if let Some(handle) = rt.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        ok
+    }
+
+    pub fn stats(&self) -> &Arc<ClientStats> {
+        &self.stats
+    }
+}
+
+impl Drop for AsyncBatchSender {
+    fn drop(&mut self) {
+        let _ = self.close(Duration::from_millis(500));
+    }
+}
+
+fn spawn_runtime(
+    config: SenderConfig,
+    stats: Arc<ClientStats>,
+    initial_rules: Vec<SinkRule>,
+) -> io::Result<SenderRuntime> {
+    let capacity = config.queue_capacity.max(64);
+    let (tx, rx) = crossbeam_channel::bounded::<ClientMsg>(capacity);
+    let handle = thread::Builder::new()
+        .name("fast-logd-sender".to_string())
+        .spawn(move || {
+            let mut worker = SenderWorker::new(config, stats, initial_rules);
+            worker.run(rx);
+        })?;
+    Ok(SenderRuntime {
+        tx,
+        handle: Some(handle),
+    })
+}
+
+#[inline]
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+struct SenderWorker {
+    config: SenderConfig,
+    stats: Arc<ClientStats>,
+    stream: Option<TcpStream>,
+    sinks: Vec<SinkRule>,
+    registered_specs: Vec<RegisterSinkSpec>,
+    tcp_buffers: HashMap<u16, Vec<u8>>,
+    tcp_error_fallback: HashMap<u16, Vec<u8>>,
+    stdout_buf: Vec<u8>,
+    stderr_buf: Vec<u8>,
+    total_buffered: usize,
+    last_send: Instant,
+    next_reconnect_at: Instant,
+    backoff: Duration,
+}
+
+impl SenderWorker {
+    fn new(config: SenderConfig, stats: Arc<ClientStats>, initial_rules: Vec<SinkRule>) -> Self {
+        let now = Instant::now();
+        let mut registered_specs = Vec::new();
+        for rule in &initial_rules {
+            if let SinkTarget::DaemonFile(spec) = &rule.target {
+                registered_specs.push(spec.clone());
+            }
+        }
+        Self {
+            config,
+            stats,
+            stream: None,
+            sinks: initial_rules,
+            registered_specs,
+            tcp_buffers: HashMap::new(),
+            tcp_error_fallback: HashMap::new(),
+            stdout_buf: Vec::new(),
+            stderr_buf: Vec::new(),
+            total_buffered: 0,
+            last_send: now,
+            next_reconnect_at: now,
+            backoff: Duration::from_millis(50),
+        }
+    }
+
+    fn run(&mut self, rx: Receiver<ClientMsg>) {
+        // Connect lazily only when a TCP daemon file sink or default TCP batch is actually used,
+        // so pure-console setups open zero sockets and start instantaneously.
+        if !self.registered_specs.is_empty() {
+            let _ = self.ensure_connected(false);
+        }
+
+        loop {
+            let wait = if self.total_buffered > 0 {
+                self.config
+                    .flush_interval
+                    .saturating_sub(self.last_send.elapsed())
+            } else {
+                self.config.flush_interval
+            };
+
+            match rx.recv_timeout(wait) {
+                Ok(msg) => {
+                    if self.handle_msg(msg, &rx) {
+                        break;
+                    }
+                    while self.total_buffered < self.config.batch_bytes {
+                        match rx.try_recv() {
+                            Ok(next) => {
+                                if self.handle_msg(next, &rx) {
+                                    return;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if self.total_buffered >= self.config.batch_bytes
+                        || self.last_send.elapsed() >= self.config.flush_interval
+                    {
+                        self.flush_all_buffers(false);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if self.total_buffered > 0 {
+                        self.flush_all_buffers(false);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.flush_all_buffers(true);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_msg(&mut self, msg: ClientMsg, rx: &Receiver<ClientMsg>) -> bool {
+        match msg {
+            ClientMsg::RawLine { sink_id, line } => {
+                let buf = self.tcp_buf_mut(sink_id);
+                let before = buf.len();
+                append_raw_line(&line, buf);
+                self.total_buffered += buf.len() - before;
+                false
+            }
+            ClientMsg::Structured(entry) => {
+                self.route_structured(&entry);
+                false
+            }
+            ClientMsg::Record(entry) => {
+                self.route_record(&entry);
+                false
+            }
+            ClientMsg::AddSink(rule) => {
+                if let SinkTarget::DaemonFile(spec) = &rule.target {
+                    self.registered_specs.push(spec.clone());
+                    if let Some(stream) = self.stream.as_mut() {
+                        if write_register_sink_frame(stream, spec).is_err() {
+                            self.stream = None;
+                        }
+                    }
+                }
+                self.sinks.push(rule);
+                false
+            }
+            ClientMsg::Flush(ack) => {
+                self.drain_ready(rx);
+                let ok = self.flush_all_and_sync();
+                let _ = ack.send(ok);
+                false
+            }
+            ClientMsg::Shutdown(ack) => {
+                self.drain_ready(rx);
+                let ok = self.flush_all_and_sync();
+                let _ = ack.send(ok);
+                true
+            }
+        }
+    }
+
+    fn drain_ready(&mut self, rx: &Receiver<ClientMsg>) {
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ClientMsg::RawLine { sink_id, line } => {
+                    let buf = self.tcp_buf_mut(sink_id);
+                    let before = buf.len();
+                    append_raw_line(&line, buf);
+                    self.total_buffered += buf.len() - before;
+                }
+                ClientMsg::Structured(entry) => self.route_structured(&entry),
+                ClientMsg::Record(entry) => self.route_record(&entry),
+                ClientMsg::AddSink(rule) => {
+                    if let SinkTarget::DaemonFile(spec) = &rule.target {
+                        self.registered_specs.push(spec.clone());
+                        if let Some(stream) = self.stream.as_mut() {
+                            if write_register_sink_frame(stream, spec).is_err() {
+                                self.stream = None;
+                            }
+                        }
+                    }
+                    self.sinks.push(rule);
+                }
+                ClientMsg::Flush(ack) => {
+                    let ok = self.flush_all_and_sync();
+                    let _ = ack.send(ok);
+                }
+                ClientMsg::Shutdown(ack) => {
+                    let ok = self.flush_all_and_sync();
+                    let _ = ack.send(ok);
+                    break;
+                }
+            }
+            if self.total_buffered >= self.config.batch_bytes {
+                self.flush_all_buffers(true);
+            }
+        }
+    }
+
+    fn tcp_buf_mut(&mut self, sink_id: u16) -> &mut Vec<u8> {
+        let cap = self.config.batch_bytes.max(4096) + 2048;
+        self.tcp_buffers
+            .entry(sink_id)
+            .or_insert_with(|| Vec::with_capacity(cap))
+    }
+
+    fn write_to_target(&mut self, target: &SinkTarget, sink_id: u16, levelno: u8, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        match target {
+            SinkTarget::DaemonFile(_) => {
+                self.tcp_buf_mut(sink_id).extend_from_slice(bytes);
+                if self.config.fallback_stderr_on_error && levelno >= 40 {
+                    self.tcp_error_fallback
+                        .entry(sink_id)
+                        .or_default()
+                        .extend_from_slice(bytes);
+                }
+            }
+            SinkTarget::Stdout => {
+                self.stdout_buf.extend_from_slice(bytes);
+            }
+            SinkTarget::Stderr => {
+                self.stderr_buf.extend_from_slice(bytes);
+            }
+        }
+        self.total_buffered += bytes.len();
+    }
+
+    fn route_structured(&mut self, entry: &StructuredLog) {
+        if self.sinks.is_empty() {
+            let mut v = Vec::with_capacity(256);
+            format_structured_json(entry, &mut v);
+            self.write_to_target(
+                &SinkTarget::DaemonFile(dummy_spec()),
+                DEFAULT_SINK_ID,
+                entry.levelno,
+                &v,
+            );
+            return;
+        }
+
+        let mut json_cache: Option<Vec<u8>> = None;
+        let mut plain_text_cache: Option<Vec<u8>> = None;
+        let mut color_text_cache: Option<Vec<u8>> = None;
+        let mut scratch = Vec::with_capacity(256);
+        let sink_count = self.sinks.len();
+
+        let lookup = |key: &str| -> Option<String> {
+            entry
+                .fields
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.to_display_string())
+        };
+
+        for i in 0..sink_count {
+            if !self.sinks[i].matches(entry.levelno, &entry.logger_name) {
+                continue;
+            }
+            let format = self.sinks[i].format;
+            let colorize = self.sinks[i].colorize;
+            let sink_id = self.sinks[i].sink_id;
+            let target = self.sinks[i].target.clone();
+
+            match format {
+                FormatStyle::Json => {
+                    let bytes = json_cache.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(256);
+                        format_structured_json(entry, &mut v);
+                        v
+                    });
+                    self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                }
+                FormatStyle::Text => {
+                    if let Some(tpl) = self.sinks[i].template.as_ref() {
+                        scratch.clear();
+                        let ctx = RenderContext {
+                            ts_millis: entry.ts_millis,
+                            levelno: entry.levelno,
+                            levelname: &entry.level,
+                            logger_name: &entry.logger_name,
+                            lineno: 0,
+                            pid: entry.pid,
+                            trace_id: &entry.trace_id,
+                            message: &entry.message,
+                            exc_text: None,
+                            extra_lookup: Some(&lookup),
+                        };
+                        tpl.render_into(&ctx, &mut scratch);
+                        let rendered = std::mem::take(&mut scratch);
+                        self.write_to_target(&target, sink_id, entry.levelno, &rendered);
+                        scratch = rendered;
+                    } else if colorize {
+                        let bytes = color_text_cache.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(256);
+                            format_structured_text(entry, true, &mut v);
+                            v
+                        });
+                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    } else {
+                        let bytes = plain_text_cache.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(256);
+                            format_structured_text(entry, false, &mut v);
+                            v
+                        });
+                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn route_record(&mut self, entry: &RecordLog) {
+        if self.sinks.is_empty() {
+            let mut v = Vec::with_capacity(256);
+            format_record_text(entry, false, &mut v);
+            self.write_to_target(
+                &SinkTarget::DaemonFile(dummy_spec()),
+                DEFAULT_SINK_ID,
+                entry.levelno,
+                &v,
+            );
+            return;
+        }
+
+        let mut json_cache: Option<Vec<u8>> = None;
+        let mut plain_text_cache: Option<Vec<u8>> = None;
+        let mut color_text_cache: Option<Vec<u8>> = None;
+        let mut scratch = Vec::with_capacity(256);
+        let sink_count = self.sinks.len();
+
+        for i in 0..sink_count {
+            if !self.sinks[i].matches(entry.levelno, &entry.logger_name) {
+                continue;
+            }
+            let format = self.sinks[i].format;
+            let colorize = self.sinks[i].colorize;
+            let sink_id = self.sinks[i].sink_id;
+            let target = self.sinks[i].target.clone();
+
+            match format {
+                FormatStyle::Json => {
+                    let bytes = json_cache.get_or_insert_with(|| {
+                        let mut v = Vec::with_capacity(256);
+                        format_record_json(entry, &mut v);
+                        v
+                    });
+                    self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                }
+                FormatStyle::Text => {
+                    if let Some(tpl) = self.sinks[i].template.as_ref() {
+                        scratch.clear();
+                        let ctx = RenderContext {
+                            ts_millis: entry.ts_millis,
+                            levelno: entry.levelno,
+                            levelname: &entry.levelname,
+                            logger_name: &entry.logger_name,
+                            lineno: entry.lineno,
+                            pid: entry.pid,
+                            trace_id: &entry.trace_id,
+                            message: &entry.message,
+                            exc_text: entry.exc_text.as_deref(),
+                            extra_lookup: None,
+                        };
+                        tpl.render_into(&ctx, &mut scratch);
+                        let rendered = std::mem::take(&mut scratch);
+                        self.write_to_target(&target, sink_id, entry.levelno, &rendered);
+                        scratch = rendered;
+                    } else if colorize {
+                        let bytes = color_text_cache.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(256);
+                            format_record_text(entry, true, &mut v);
+                            v
+                        });
+                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    } else {
+                        let bytes = plain_text_cache.get_or_insert_with(|| {
+                            let mut v = Vec::with_capacity(256);
+                            format_record_text(entry, false, &mut v);
+                            v
+                        });
+                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn has_tcp_sinks(&self) -> bool {
+        self.sinks.is_empty() || !self.registered_specs.is_empty()
+    }
+
+    fn ensure_connected(&mut self, force: bool) -> bool {
+        if self.stream.is_some() {
+            return true;
+        }
+        let now = Instant::now();
+        if !force && now < self.next_reconnect_at {
+            return false;
+        }
+
+        let resolved: Option<SocketAddr> = self
+            .config
+            .addr
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next());
+
+        let Some(sock_addr) = resolved else {
+            self.schedule_backoff();
+            return false;
+        };
+
+        match TcpStream::connect_timeout(&sock_addr, self.config.connect_timeout) {
+            Ok(mut stream) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+
+                for spec in &self.registered_specs {
+                    if write_register_sink_frame(&mut stream, spec).is_err() {
+                        self.schedule_backoff();
+                        return false;
+                    }
+                }
+
+                self.stream = Some(stream);
+                self.backoff = Duration::from_millis(50);
+                self.next_reconnect_at = now;
+                true
+            }
+            Err(_) => {
+                self.schedule_backoff();
+                false
+            }
+        }
+    }
+
+    fn schedule_backoff(&mut self) {
+        self.next_reconnect_at = Instant::now() + self.backoff;
+        self.backoff = (self.backoff * 2).min(Duration::from_secs(1));
+    }
+
+    fn flush_all_buffers(&mut self, force_connect: bool) -> bool {
+        let mut all_ok = true;
+
+        if !self.stdout_buf.is_empty() {
+            let mut out = io::stdout().lock();
+            if out.write_all(&self.stdout_buf).is_ok() {
+                let _ = out.flush();
+                self.stats.sent_batches.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .sent_bytes
+                    .fetch_add(self.stdout_buf.len() as u64, Ordering::Relaxed);
+            } else {
+                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                all_ok = false;
+            }
+            self.stdout_buf.clear();
+        }
+
+        if !self.stderr_buf.is_empty() {
+            let mut err = io::stderr().lock();
+            if err.write_all(&self.stderr_buf).is_ok() {
+                let _ = err.flush();
+                self.stats.sent_batches.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .sent_bytes
+                    .fetch_add(self.stderr_buf.len() as u64, Ordering::Relaxed);
+            } else {
+                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                all_ok = false;
+            }
+            self.stderr_buf.clear();
+        }
+
+        let sink_ids: Vec<u16> = self
+            .tcp_buffers
+            .iter()
+            .filter_map(|(&id, b)| if b.is_empty() { None } else { Some(id) })
+            .collect();
+
+        let mut stderr_fallback_written = false;
+        for sink_id in sink_ids {
+            let payload = self.tcp_buffers.get_mut(&sink_id).map(std::mem::take);
+            let err_backup = self
+                .tcp_error_fallback
+                .get_mut(&sink_id)
+                .map(std::mem::take);
+            if let Some(mut buf) = payload {
+                let ok = self.send_tcp_batch_with_retry(sink_id, &buf, force_connect);
+                if !ok {
+                    all_ok = false;
+                    if self.config.fallback_stderr_on_error && !stderr_fallback_written {
+                        if let Some(err_bytes) = &err_backup {
+                            if !err_bytes.is_empty() {
+                                let mut err = io::stderr().lock();
+                                let _ = err.write_all(err_bytes);
+                                let _ = err.flush();
+                                self.stats.stderr_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                stderr_fallback_written = true;
+                            }
+                        }
+                    }
+                }
+                buf.clear();
+                self.tcp_buffers.insert(sink_id, buf);
+            }
+            if let Some(mut eb) = err_backup {
+                eb.clear();
+                self.tcp_error_fallback.insert(sink_id, eb);
+            }
+        }
+
+        self.total_buffered = 0;
+        self.last_send = Instant::now();
+        all_ok
+    }
+
+    fn flush_all_and_sync(&mut self) -> bool {
+        let batches_ok = self.flush_all_buffers(true);
+        if !self.has_tcp_sinks() {
+            return batches_ok;
+        }
+        if !batches_ok || !self.ensure_connected(true) {
+            return false;
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return false;
+        };
+        if write_frame(stream, FRAME_SYNC_REQ, &[]).is_err() || stream.flush().is_err() {
+            self.stream = None;
+            self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        match read_frame(stream) {
+            Ok(Some((FRAME_SYNC_ACK, _))) => true,
+            _ => {
+                self.stream = None;
+                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn send_tcp_batch_with_retry(
+        &mut self,
+        sink_id: u16,
+        data: &[u8],
+        force_connect: bool,
+    ) -> bool {
+        for attempt in 0..2 {
+            if !self.ensure_connected(force_connect || attempt == 1) {
+                self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            let Some(stream) = self.stream.as_mut() else {
+                return false;
+            };
+            match write_batch_frame(stream, sink_id, data) {
+                Ok(()) => {
+                    self.stats.sent_batches.fetch_add(1, Ordering::Relaxed);
+                    self.stats
+                        .sent_bytes
+                        .fetch_add(data.len() as u64, Ordering::Relaxed);
+                    return true;
+                }
+                Err(_) => {
+                    self.stream = None;
+                    if attempt == 0 {
+                        self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.stats.send_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn dummy_spec() -> RegisterSinkSpec {
+    RegisterSinkSpec {
+        sink_id: DEFAULT_SINK_ID,
+        path: String::new(),
+        max_file_size: 0,
+        rotate_daily: false,
+        rotate_at: None,
+        max_backups: 0,
+        retention_days: 0,
+        backup_naming: String::new(),
+        compression: String::new(),
+    }
+}
+
+fn append_raw_line(line: &str, buf: &mut Vec<u8>) {
+    if line.is_empty() {
+        return;
+    }
+    buf.extend_from_slice(line.as_bytes());
+    if !line.ends_with('\n') {
+        buf.push(b'\n');
+    }
+}
+
+#[inline]
+fn format_ts_iso(ts_millis: i64) -> String {
+    DateTime::from_timestamp_millis(ts_millis)
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .to_rfc3339_opts(SecondsFormat::Millis, true)
+        })
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+}
+
+#[inline]
+fn format_ts_human(ts_millis: i64) -> String {
+    DateTime::from_timestamp_millis(ts_millis)
+        .map(|dt| {
+            dt.with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M:%S%.3f")
+                .to_string()
+        })
+        .unwrap_or_else(|| "1970-01-01 00:00:00.000".to_string())
+}
+
+pub fn format_structured_json(entry: &StructuredLog, buf: &mut Vec<u8>) {
+    let ts = format_ts_iso(entry.ts_millis);
+    let _ = write!(buf, "{{\"ts\":\"{ts}\",\"level\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.level);
+    let _ = write!(buf, ",\"pid\":{}", entry.pid);
+    if !entry.trace_id.is_empty() {
+        buf.extend_from_slice(b",\"trace_id\":");
+        let _ = serde_json::to_writer(&mut *buf, &entry.trace_id);
+    }
+    buf.extend_from_slice(b",\"logger\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.logger_name);
+    buf.extend_from_slice(b",\"msg\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.message);
+
+    for (key, value) in &entry.fields {
+        buf.push(b',');
+        let _ = serde_json::to_writer(&mut *buf, key);
+        buf.push(b':');
+        match value {
+            FieldValue::Str(s) => {
+                let _ = serde_json::to_writer(&mut *buf, s);
+            }
+            FieldValue::Int(i) => {
+                let _ = write!(buf, "{i}");
+            }
+            FieldValue::Float(f) => {
+                if f.is_finite() {
+                    let _ = serde_json::to_writer(&mut *buf, f);
+                } else {
+                    buf.extend_from_slice(b"null");
+                }
+            }
+            FieldValue::Bool(b) => {
+                buf.extend_from_slice(if *b { b"true" } else { b"false" });
+            }
+            FieldValue::Null => {
+                buf.extend_from_slice(b"null");
+            }
+        }
+    }
+    buf.extend_from_slice(b"}\n");
+}
+
+#[inline]
+fn level_ansi(levelno: u8) -> &'static str {
+    match levelno {
+        0..=9 => "\x1b[36m",
+        10..=19 => "\x1b[34m",
+        20..=24 => "\x1b[1m",
+        25..=29 => "\x1b[32m",
+        30..=39 => "\x1b[33m",
+        40..=49 => "\x1b[31m",
+        _ => "\x1b[1;31m",
+    }
+}
+
+pub fn format_structured_text(entry: &StructuredLog, colorize: bool, buf: &mut Vec<u8>) {
+    let ts = format_ts_human(entry.ts_millis);
+    if colorize {
+        let lc = level_ansi(entry.levelno);
+        if entry.trace_id.is_empty() {
+            let _ = write!(
+                buf,
+                "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
+                entry.level, entry.pid, entry.logger_name, entry.message
+            );
+        } else {
+            let _ = write!(
+                buf,
+                "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[36mtrace={}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
+                entry.level, entry.trace_id, entry.pid, entry.logger_name, entry.message
+            );
+        }
+    } else if entry.trace_id.is_empty() {
+        let _ = write!(
+            buf,
+            "{ts} | {:<8} | pid={} | {} - {}",
+            entry.level, entry.pid, entry.logger_name, entry.message
+        );
+    } else {
+        let _ = write!(
+            buf,
+            "{ts} | {:<8} | trace={} | pid={} | {} - {}",
+            entry.level, entry.trace_id, entry.pid, entry.logger_name, entry.message
+        );
+    }
+    for (k, v) in &entry.fields {
+        let _ = write!(buf, " {k}=");
+        match v {
+            FieldValue::Str(s) => buf.extend_from_slice(s.as_bytes()),
+            FieldValue::Int(i) => {
+                let _ = write!(buf, "{i}");
+            }
+            FieldValue::Float(f) => {
+                let _ = write!(buf, "{f}");
+            }
+            FieldValue::Bool(b) => {
+                buf.extend_from_slice(if *b { b"true" } else { b"false" });
+            }
+            FieldValue::Null => buf.extend_from_slice(b"null"),
+        }
+    }
+    buf.push(b'\n');
+}
+
+pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) {
+    let ts = format_ts_human(entry.ts_millis);
+    let msg = if entry.exc_text.is_some() {
+        entry.message.trim_end_matches(['\r', '\n'])
+    } else {
+        entry.message.as_str()
+    };
+    if colorize {
+        let lc = level_ansi(entry.levelno);
+        let _ = write!(
+            buf,
+            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | ",
+            entry.levelname
+        );
+        if !entry.trace_id.is_empty() {
+            let _ = write!(buf, "\x1b[36mtrace={}\x1b[0m | ", entry.trace_id);
+        }
+        if entry.lineno > 0 {
+            let _ = write!(
+                buf,
+                "\x1b[2mpid={}\x1b[0m | \x1b[36m{}:{}\x1b[0m - {lc}{msg}\x1b[0m",
+                entry.pid, entry.logger_name, entry.lineno
+            );
+        } else {
+            let _ = write!(
+                buf,
+                "\x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{msg}\x1b[0m",
+                entry.pid, entry.logger_name
+            );
+        }
+    } else {
+        let _ = write!(buf, "{ts} | {:<8} | ", entry.levelname);
+        if !entry.trace_id.is_empty() {
+            let _ = write!(buf, "trace={} | ", entry.trace_id);
+        }
+        if entry.lineno > 0 {
+            let _ = write!(
+                buf,
+                "pid={} | {}:{} - {msg}",
+                entry.pid, entry.logger_name, entry.lineno
+            );
+        } else {
+            let _ = write!(buf, "pid={} | {} - {msg}", entry.pid, entry.logger_name);
+        }
+    }
+    if let Some(exc) = &entry.exc_text {
+        if !exc.is_empty() {
+            buf.push(b'\n');
+            buf.extend_from_slice(exc.as_bytes());
+        }
+    }
+    if !buf.ends_with(b"\n") {
+        buf.push(b'\n');
+    }
+}
+
+pub fn format_record_json(entry: &RecordLog, buf: &mut Vec<u8>) {
+    let ts = format_ts_iso(entry.ts_millis);
+    let _ = write!(buf, "{{\"ts\":\"{ts}\",\"level\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.levelname);
+    let _ = write!(buf, ",\"pid\":{}", entry.pid);
+    if !entry.trace_id.is_empty() {
+        buf.extend_from_slice(b",\"trace_id\":");
+        let _ = serde_json::to_writer(&mut *buf, &entry.trace_id);
+    }
+    buf.extend_from_slice(b",\"logger\":");
+    let _ = serde_json::to_writer(&mut *buf, &entry.logger_name);
+    let _ = write!(buf, ",\"line\":{},\"msg\":", entry.lineno);
+    let _ = serde_json::to_writer(&mut *buf, &entry.message);
+    if let Some(exc) = &entry.exc_text {
+        if !exc.is_empty() {
+            buf.extend_from_slice(b",\"exc\":");
+            let _ = serde_json::to_writer(&mut *buf, exc);
+        }
+    }
+    buf.extend_from_slice(b"}\n");
+}

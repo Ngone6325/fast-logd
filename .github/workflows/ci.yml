@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (protocol & logd)
+        run: cargo clippy -p fast-logd-protocol -p fast-logd --all-targets -- -D warnings
+      - name: Clippy (pyclient)
+        run: cargo clippy -p fast-logd-client --features extension-module -- -D warnings
+      - name: Run Rust unit tests
+        run: cargo test -p fast-logd-protocol -p fast-logd
+
+  python:
+    name: Python ${{ matrix.python-version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install build & test dependencies
+        run: python -m pip install --upgrade pip maturin pytest pyyaml
+      - name: Build fast-logd daemon & stage binary
+        shell: bash
+        run: |
+          cargo build --release -p fast-logd --bin fast-logd
+          mkdir -p wheel_data/scripts
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            cp target/release/fast-logd.exe wheel_data/scripts/fast-logd.exe
+          else
+            cp target/release/fast-logd wheel_data/scripts/fast-logd
+            chmod +x wheel_data/scripts/fast-logd
+          fi
+      - name: Build & install wheel
+        shell: bash
+        run: |
+          maturin build --release --interpreter "$(which python)" --out dist
+          python -m pip install --force-reinstall dist/*.whl
+      - name: Run pytest integration suite
+        run: pytest -v

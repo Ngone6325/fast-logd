@@ -1,0 +1,43 @@
+# Optional generic YAML configuration example for fast-logd.
+# Install PyYAML only if you want YAML loading: `pip install fast-logd[yaml]`
+
+service_name: demo-service
+
+daemon:
+  addr: ${FAST_LOGD_ADDR:-127.0.0.1:19527}
+  queue_capacity: 32768
+  batch_bytes: 32768
+  flush_ms: 10
+  fallback_stderr_on_error: true
+  clean_traceback: true
+
+sinks:
+  - target: stdout
+    level: INFO
+    colorize: true
+    format: "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | <level>{level:<8}</level> | <cyan>{name}:{line}</cyan> - <level>{message}</level>"
+    filters:
+      - sqlalchemy.engine
+      - uvicorn.access
+
+  - target: logs/${service_name}.log
+    level: INFO
+    rotation: "100 MB, 00:00"
+    retention: "7 days"
+    compression: gz
+    backup_naming: date
+    filters:
+      - sqlalchemy.engine
+
+  - target: logs/${service_name}_error.log
+    level: ERROR
+    rotation: "00:00"
+    retention: "30 days"
+    compression: zip
+
+  - target: logs/${service_name}.jsonl
+    level: INFO
+    serialize: true
+    rotation: "200 MB"
+    retention: "10 files"
+    compression: zst

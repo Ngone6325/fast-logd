@@ -1,0 +1,22 @@
+[package]
+name = "fast-logd-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GIL-free PyO3 async batch logging client for fast-logd"
+
+[lib]
+name = "_fast_logd"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+fast-logd-protocol = { workspace = true }
+crossbeam-channel = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+pyo3 = { workspace = true }
