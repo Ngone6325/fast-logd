@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -46,8 +47,8 @@ impl FieldValue {
 pub struct StructuredLog {
     pub ts_millis: i64,
     pub levelno: u8,
-    pub level: String,
-    pub logger_name: String,
+    pub level: Cow<'static, str>,
+    pub logger_name: Cow<'static, str>,
     pub pid: u32,
     pub trace_id: String,
     pub message: String,
@@ -59,8 +60,8 @@ pub struct StructuredLog {
 pub struct RecordLog {
     pub ts_millis: i64,
     pub levelno: u8,
-    pub levelname: String,
-    pub logger_name: String,
+    pub levelname: Cow<'static, str>,
+    pub logger_name: Cow<'static, str>,
     pub lineno: u32,
     pub pid: u32,
     pub trace_id: String,
@@ -497,6 +498,24 @@ impl Write for ClientStream {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    DaemonFile,
+    Stdout,
+    Stderr,
+}
+
+impl TargetKind {
+    #[inline]
+    fn from_target(target: &SinkTarget) -> Self {
+        match target {
+            SinkTarget::DaemonFile(_) => Self::DaemonFile,
+            SinkTarget::Stdout => Self::Stdout,
+            SinkTarget::Stderr => Self::Stderr,
+        }
+    }
+}
+
 struct SenderWorker {
     config: SenderConfig,
     stats: Arc<ClientStats>,
@@ -507,6 +526,10 @@ struct SenderWorker {
     tcp_error_fallback: HashMap<u16, Vec<u8>>,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
+    json_buf: Vec<u8>,
+    plain_buf: Vec<u8>,
+    color_buf: Vec<u8>,
+    tpl_buf: Vec<u8>,
     total_buffered: usize,
     last_send: Instant,
     next_reconnect_at: Instant,
@@ -533,6 +556,10 @@ impl SenderWorker {
             tcp_error_fallback: HashMap::new(),
             stdout_buf: Vec::new(),
             stderr_buf: Vec::new(),
+            json_buf: Vec::with_capacity(512),
+            plain_buf: Vec::with_capacity(512),
+            color_buf: Vec::with_capacity(512),
+            tpl_buf: Vec::with_capacity(512),
             total_buffered: 0,
             last_send: now,
             next_reconnect_at: now,
@@ -547,6 +574,7 @@ impl SenderWorker {
         if !self.registered_specs.is_empty() {
             let _ = self.ensure_connected(false);
         }
+        let burst_limit = self.config.batch_bytes.saturating_mul(8).max(256 * 1024);
 
         loop {
             let wait = if self.total_buffered > 0 {
@@ -562,7 +590,11 @@ impl SenderWorker {
                     if self.handle_msg(msg, &rx) {
                         break;
                     }
-                    while self.total_buffered < self.config.batch_bytes {
+                    // Flush at `batch_bytes` under normal load, but keep draining up to
+                    // `burst_limit` while the queue is still non-empty to cut write syscalls.
+                    while self.total_buffered < self.config.batch_bytes
+                        || (self.total_buffered < burst_limit && !rx.is_empty())
+                    {
                         match rx.try_recv() {
                             Ok(next) => {
                                 if self.handle_msg(next, &rx) {
@@ -685,12 +717,12 @@ impl SenderWorker {
             .or_insert_with(|| Vec::with_capacity(cap))
     }
 
-    fn write_to_target(&mut self, target: &SinkTarget, sink_id: u16, levelno: u8, bytes: &[u8]) {
+    fn write_to_target(&mut self, kind: TargetKind, sink_id: u16, levelno: u8, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        match target {
-            SinkTarget::DaemonFile(_) => {
+        match kind {
+            TargetKind::DaemonFile => {
                 self.tcp_buf_mut(sink_id).extend_from_slice(bytes);
                 if self.config.fallback_stderr_on_error && levelno >= 40 {
                     self.tcp_error_fallback
@@ -699,10 +731,10 @@ impl SenderWorker {
                         .extend_from_slice(bytes);
                 }
             }
-            SinkTarget::Stdout => {
+            TargetKind::Stdout => {
                 self.stdout_buf.extend_from_slice(bytes);
             }
-            SinkTarget::Stderr => {
+            TargetKind::Stderr => {
                 self.stderr_buf.extend_from_slice(bytes);
             }
         }
@@ -711,21 +743,17 @@ impl SenderWorker {
 
     fn route_structured(&mut self, entry: &StructuredLog) {
         if self.sinks.is_empty() {
-            let mut v = Vec::with_capacity(256);
-            format_structured_json(entry, &mut v);
-            self.write_to_target(
-                &SinkTarget::DaemonFile(dummy_spec()),
-                DEFAULT_SINK_ID,
-                entry.levelno,
-                &v,
-            );
+            let mut buf = std::mem::take(&mut self.json_buf);
+            buf.clear();
+            format_structured_json(entry, &mut buf);
+            self.write_to_target(TargetKind::DaemonFile, DEFAULT_SINK_ID, entry.levelno, &buf);
+            self.json_buf = buf;
             return;
         }
 
-        let mut json_cache: Option<Vec<u8>> = None;
-        let mut plain_text_cache: Option<Vec<u8>> = None;
-        let mut color_text_cache: Option<Vec<u8>> = None;
-        let mut scratch = Vec::with_capacity(256);
+        let mut json_ready = false;
+        let mut plain_ready = false;
+        let mut color_ready = false;
         let sink_count = self.sinks.len();
 
         let lookup = |key: &str| -> Option<String> {
@@ -743,50 +771,58 @@ impl SenderWorker {
             let format = self.sinks[i].format;
             let colorize = self.sinks[i].colorize;
             let sink_id = self.sinks[i].sink_id;
-            let target = self.sinks[i].target.clone();
+            let kind = TargetKind::from_target(&self.sinks[i].target);
 
             match format {
                 FormatStyle::Json => {
-                    let bytes = json_cache.get_or_insert_with(|| {
-                        let mut v = Vec::with_capacity(256);
-                        format_structured_json(entry, &mut v);
-                        v
-                    });
-                    self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    let mut buf = std::mem::take(&mut self.json_buf);
+                    if !json_ready {
+                        buf.clear();
+                        format_structured_json(entry, &mut buf);
+                        json_ready = true;
+                    }
+                    self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                    self.json_buf = buf;
                 }
                 FormatStyle::Text => {
-                    if let Some(tpl) = self.sinks[i].template.as_ref() {
-                        scratch.clear();
-                        let ctx = RenderContext {
-                            ts_millis: entry.ts_millis,
-                            levelno: entry.levelno,
-                            levelname: &entry.level,
-                            logger_name: &entry.logger_name,
-                            lineno: 0,
-                            pid: entry.pid,
-                            trace_id: &entry.trace_id,
-                            message: &entry.message,
-                            exc_text: None,
-                            extra_lookup: Some(&lookup),
-                        };
-                        tpl.render_into(&ctx, &mut scratch);
-                        let rendered = std::mem::take(&mut scratch);
-                        self.write_to_target(&target, sink_id, entry.levelno, &rendered);
-                        scratch = rendered;
+                    if self.sinks[i].template.is_some() {
+                        let mut buf = std::mem::take(&mut self.tpl_buf);
+                        buf.clear();
+                        if let Some(tpl) = self.sinks[i].template.as_ref() {
+                            let ctx = RenderContext {
+                                ts_millis: entry.ts_millis,
+                                levelno: entry.levelno,
+                                levelname: &entry.level,
+                                logger_name: &entry.logger_name,
+                                lineno: 0,
+                                pid: entry.pid,
+                                trace_id: &entry.trace_id,
+                                message: &entry.message,
+                                exc_text: None,
+                                extra_lookup: Some(&lookup),
+                            };
+                            tpl.render_into(&ctx, &mut buf);
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.tpl_buf = buf;
                     } else if colorize {
-                        let bytes = color_text_cache.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(256);
-                            format_structured_text(entry, true, &mut v);
-                            v
-                        });
-                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                        let mut buf = std::mem::take(&mut self.color_buf);
+                        if !color_ready {
+                            buf.clear();
+                            format_structured_text(entry, true, &mut buf);
+                            color_ready = true;
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.color_buf = buf;
                     } else {
-                        let bytes = plain_text_cache.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(256);
-                            format_structured_text(entry, false, &mut v);
-                            v
-                        });
-                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                        let mut buf = std::mem::take(&mut self.plain_buf);
+                        if !plain_ready {
+                            buf.clear();
+                            format_structured_text(entry, false, &mut buf);
+                            plain_ready = true;
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.plain_buf = buf;
                     }
                 }
             }
@@ -795,44 +831,42 @@ impl SenderWorker {
 
     fn route_record(&mut self, entry: &RecordLog) {
         if self.sinks.is_empty() {
-            let mut v = Vec::with_capacity(256);
-            format_record_text(entry, false, &mut v);
-            self.write_to_target(
-                &SinkTarget::DaemonFile(dummy_spec()),
-                DEFAULT_SINK_ID,
-                entry.levelno,
-                &v,
-            );
+            let mut buf = std::mem::take(&mut self.plain_buf);
+            buf.clear();
+            format_record_text(entry, false, &mut buf);
+            self.write_to_target(TargetKind::DaemonFile, DEFAULT_SINK_ID, entry.levelno, &buf);
+            self.plain_buf = buf;
             return;
         }
 
-        let mut json_cache: Option<Vec<u8>> = None;
-        let mut plain_text_cache: Option<Vec<u8>> = None;
-        let mut color_text_cache: Option<Vec<u8>> = None;
-        let mut scratch = Vec::with_capacity(256);
-        let sink_count = self.sinks.len();
-
-        for i in 0..sink_count {
-            if !self.sinks[i].matches(entry.levelno, &entry.logger_name) {
-                continue;
+        // Fast path for the common single-sink setup: format directly into the destination buffer
+        // with zero intermediate buffer copy or sink target clone.
+        if self.sinks.len() == 1 {
+            let sink = &self.sinks[0];
+            if !sink.matches(entry.levelno, &entry.logger_name) {
+                return;
             }
-            let format = self.sinks[i].format;
-            let colorize = self.sinks[i].colorize;
-            let sink_id = self.sinks[i].sink_id;
-            let target = self.sinks[i].target.clone();
-
+            let sink_id = sink.sink_id;
+            let format = sink.format;
+            let colorize = sink.colorize;
+            let kind = TargetKind::from_target(&sink.target);
+            let needs_fallback = kind == TargetKind::DaemonFile
+                && self.config.fallback_stderr_on_error
+                && entry.levelno >= 40;
+            let cap = self.config.batch_bytes.max(4096) + 2048;
+            let dst = match kind {
+                TargetKind::DaemonFile => self
+                    .tcp_buffers
+                    .entry(sink_id)
+                    .or_insert_with(|| Vec::with_capacity(cap)),
+                TargetKind::Stdout => &mut self.stdout_buf,
+                TargetKind::Stderr => &mut self.stderr_buf,
+            };
+            let before = dst.len();
             match format {
-                FormatStyle::Json => {
-                    let bytes = json_cache.get_or_insert_with(|| {
-                        let mut v = Vec::with_capacity(256);
-                        format_record_json(entry, &mut v);
-                        v
-                    });
-                    self.write_to_target(&target, sink_id, entry.levelno, bytes);
-                }
+                FormatStyle::Json => format_record_json(entry, dst),
                 FormatStyle::Text => {
-                    if let Some(tpl) = self.sinks[i].template.as_ref() {
-                        scratch.clear();
+                    if let Some(tpl) = self.sinks[0].template.as_ref() {
                         let ctx = RenderContext {
                             ts_millis: entry.ts_millis,
                             levelno: entry.levelno,
@@ -845,24 +879,88 @@ impl SenderWorker {
                             exc_text: entry.exc_text.as_deref(),
                             extra_lookup: None,
                         };
-                        tpl.render_into(&ctx, &mut scratch);
-                        let rendered = std::mem::take(&mut scratch);
-                        self.write_to_target(&target, sink_id, entry.levelno, &rendered);
-                        scratch = rendered;
-                    } else if colorize {
-                        let bytes = color_text_cache.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(256);
-                            format_record_text(entry, true, &mut v);
-                            v
-                        });
-                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                        tpl.render_into(&ctx, dst);
                     } else {
-                        let bytes = plain_text_cache.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(256);
-                            format_record_text(entry, false, &mut v);
-                            v
-                        });
-                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                        format_record_text(entry, colorize, dst);
+                    }
+                }
+            }
+            let written = dst.len() - before;
+            if needs_fallback && written > 0 {
+                let slice = &dst[before..];
+                self.tcp_error_fallback
+                    .entry(sink_id)
+                    .or_default()
+                    .extend_from_slice(slice);
+            }
+            self.total_buffered += written;
+            return;
+        }
+
+        let mut json_ready = false;
+        let mut plain_ready = false;
+        let mut color_ready = false;
+        let sink_count = self.sinks.len();
+
+        for i in 0..sink_count {
+            if !self.sinks[i].matches(entry.levelno, &entry.logger_name) {
+                continue;
+            }
+            let format = self.sinks[i].format;
+            let colorize = self.sinks[i].colorize;
+            let sink_id = self.sinks[i].sink_id;
+            let kind = TargetKind::from_target(&self.sinks[i].target);
+
+            match format {
+                FormatStyle::Json => {
+                    let mut buf = std::mem::take(&mut self.json_buf);
+                    if !json_ready {
+                        buf.clear();
+                        format_record_json(entry, &mut buf);
+                        json_ready = true;
+                    }
+                    self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                    self.json_buf = buf;
+                }
+                FormatStyle::Text => {
+                    if self.sinks[i].template.is_some() {
+                        let mut buf = std::mem::take(&mut self.tpl_buf);
+                        buf.clear();
+                        if let Some(tpl) = self.sinks[i].template.as_ref() {
+                            let ctx = RenderContext {
+                                ts_millis: entry.ts_millis,
+                                levelno: entry.levelno,
+                                levelname: &entry.levelname,
+                                logger_name: &entry.logger_name,
+                                lineno: entry.lineno,
+                                pid: entry.pid,
+                                trace_id: &entry.trace_id,
+                                message: &entry.message,
+                                exc_text: entry.exc_text.as_deref(),
+                                extra_lookup: None,
+                            };
+                            tpl.render_into(&ctx, &mut buf);
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.tpl_buf = buf;
+                    } else if colorize {
+                        let mut buf = std::mem::take(&mut self.color_buf);
+                        if !color_ready {
+                            buf.clear();
+                            format_record_text(entry, true, &mut buf);
+                            color_ready = true;
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.color_buf = buf;
+                    } else {
+                        let mut buf = std::mem::take(&mut self.plain_buf);
+                        if !plain_ready {
+                            buf.clear();
+                            format_record_text(entry, false, &mut buf);
+                            plain_ready = true;
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.plain_buf = buf;
                     }
                 }
             }
@@ -873,22 +971,18 @@ impl SenderWorker {
         let prepared = PreparedEvent::from_entry(entry);
 
         if self.sinks.is_empty() {
-            let mut v = Vec::with_capacity(512);
-            format_event_json(entry, &prepared, &mut v);
-            self.write_to_target(
-                &SinkTarget::DaemonFile(dummy_spec()),
-                DEFAULT_SINK_ID,
-                entry.levelno,
-                &v,
-            );
+            let mut buf = std::mem::take(&mut self.json_buf);
+            buf.clear();
+            format_event_json(entry, &prepared, &mut buf);
+            self.write_to_target(TargetKind::DaemonFile, DEFAULT_SINK_ID, entry.levelno, &buf);
+            self.json_buf = buf;
             return;
         }
 
-        let mut json_cache: Option<Vec<u8>> = None;
-        let mut plain_text_cache: Option<Vec<u8>> = None;
-        let mut color_text_cache: Option<Vec<u8>> = None;
+        let mut json_ready = false;
+        let mut plain_ready = false;
+        let mut color_ready = false;
         let mut display_msg_cache: Option<String> = None;
-        let mut scratch = Vec::with_capacity(512);
         let sink_count = self.sinks.len();
 
         let lookup = |key: &str| -> Option<String> {
@@ -912,52 +1006,60 @@ impl SenderWorker {
             let format = self.sinks[i].format;
             let colorize = self.sinks[i].colorize;
             let sink_id = self.sinks[i].sink_id;
-            let target = self.sinks[i].target.clone();
+            let kind = TargetKind::from_target(&self.sinks[i].target);
 
             match format {
                 FormatStyle::Json => {
-                    let bytes = json_cache.get_or_insert_with(|| {
-                        let mut v = Vec::with_capacity(512);
-                        format_event_json(entry, &prepared, &mut v);
-                        v
-                    });
-                    self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                    let mut buf = std::mem::take(&mut self.json_buf);
+                    if !json_ready {
+                        buf.clear();
+                        format_event_json(entry, &prepared, &mut buf);
+                        json_ready = true;
+                    }
+                    self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                    self.json_buf = buf;
                 }
                 FormatStyle::Text => {
-                    if let Some(tpl) = self.sinks[i].template.as_ref() {
+                    if self.sinks[i].template.is_some() {
                         let msg = display_msg_cache
                             .get_or_insert_with(|| build_event_display_message(entry, &prepared));
-                        scratch.clear();
-                        let ctx = RenderContext {
-                            ts_millis: entry.ts_millis,
-                            levelno: entry.levelno,
-                            levelname: &entry.levelname,
-                            logger_name: &entry.logger_name,
-                            lineno: 0,
-                            pid: entry.pid,
-                            trace_id: &entry.trace_id,
-                            message: msg,
-                            exc_text: entry.exc_text.as_deref(),
-                            extra_lookup: Some(&lookup),
-                        };
-                        tpl.render_into(&ctx, &mut scratch);
-                        let rendered = std::mem::take(&mut scratch);
-                        self.write_to_target(&target, sink_id, entry.levelno, &rendered);
-                        scratch = rendered;
+                        let mut buf = std::mem::take(&mut self.tpl_buf);
+                        buf.clear();
+                        if let Some(tpl) = self.sinks[i].template.as_ref() {
+                            let ctx = RenderContext {
+                                ts_millis: entry.ts_millis,
+                                levelno: entry.levelno,
+                                levelname: &entry.levelname,
+                                logger_name: &entry.logger_name,
+                                lineno: 0,
+                                pid: entry.pid,
+                                trace_id: &entry.trace_id,
+                                message: msg,
+                                exc_text: entry.exc_text.as_deref(),
+                                extra_lookup: Some(&lookup),
+                            };
+                            tpl.render_into(&ctx, &mut buf);
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.tpl_buf = buf;
                     } else if colorize {
-                        let bytes = color_text_cache.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(512);
-                            format_event_text(entry, &prepared, true, &mut v);
-                            v
-                        });
-                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                        let mut buf = std::mem::take(&mut self.color_buf);
+                        if !color_ready {
+                            buf.clear();
+                            format_event_text(entry, &prepared, true, &mut buf);
+                            color_ready = true;
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.color_buf = buf;
                     } else {
-                        let bytes = plain_text_cache.get_or_insert_with(|| {
-                            let mut v = Vec::with_capacity(512);
-                            format_event_text(entry, &prepared, false, &mut v);
-                            v
-                        });
-                        self.write_to_target(&target, sink_id, entry.levelno, bytes);
+                        let mut buf = std::mem::take(&mut self.plain_buf);
+                        if !plain_ready {
+                            buf.clear();
+                            format_event_text(entry, &prepared, false, &mut buf);
+                            plain_ready = true;
+                        }
+                        self.write_to_target(kind, sink_id, entry.levelno, &buf);
+                        self.plain_buf = buf;
                     }
                 }
             }
@@ -1193,20 +1295,6 @@ impl SenderWorker {
     }
 }
 
-fn dummy_spec() -> RegisterSinkSpec {
-    RegisterSinkSpec {
-        sink_id: DEFAULT_SINK_ID,
-        path: String::new(),
-        max_file_size: 0,
-        rotate_daily: false,
-        rotate_at: None,
-        max_backups: 0,
-        retention_days: 0,
-        backup_naming: String::new(),
-        compression: String::new(),
-    }
-}
-
 fn append_raw_line(line: &str, buf: &mut Vec<u8>) {
     if line.is_empty() {
         return;
@@ -1242,6 +1330,54 @@ impl TsCache {
 thread_local! {
     static TS_CACHE: std::cell::RefCell<TsCache> =
         const { std::cell::RefCell::new(TsCache::empty()) };
+}
+
+#[inline]
+fn push_u32(buf: &mut Vec<u8>, mut n: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn push_i64(buf: &mut Vec<u8>, n: i64) {
+    if n < 0 {
+        buf.push(b'-');
+    }
+    let mut u = n.unsigned_abs();
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn push_level_padded(buf: &mut Vec<u8>, level: &str) {
+    const SPACES: &[u8] = b"        ";
+    buf.extend_from_slice(level.as_bytes());
+    let char_len = if level.is_ascii() {
+        level.len()
+    } else {
+        level.chars().count()
+    };
+    if char_len < 8 {
+        buf.extend_from_slice(&SPACES[..8 - char_len]);
+    }
 }
 
 #[inline]
@@ -1388,44 +1524,49 @@ fn level_ansi(levelno: u8) -> &'static str {
 
 pub fn format_structured_text(entry: &StructuredLog, colorize: bool, buf: &mut Vec<u8>) {
     if colorize {
-        let lc = level_ansi(entry.levelno);
+        let lc = level_ansi(entry.levelno).as_bytes();
         buf.extend_from_slice(b"\x1b[32m");
         write_ts_human(entry.ts_millis, buf);
-        if entry.trace_id.is_empty() {
-            let _ = write!(
-                buf,
-                "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
-                entry.level, entry.pid, entry.logger_name, entry.message
-            );
-        } else {
-            let _ = write!(
-                buf,
-                "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36mtrace={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
-                entry.level, entry.pid, entry.trace_id, entry.logger_name, entry.message
-            );
+        buf.extend_from_slice(b"\x1b[0m | ");
+        buf.extend_from_slice(lc);
+        push_level_padded(buf, &entry.level);
+        buf.extend_from_slice(b"\x1b[0m | \x1b[2mpid=");
+        push_u32(buf, entry.pid);
+        buf.extend_from_slice(b"\x1b[0m | ");
+        if !entry.trace_id.is_empty() {
+            buf.extend_from_slice(b"\x1b[36mtrace=");
+            buf.extend_from_slice(entry.trace_id.as_bytes());
+            buf.extend_from_slice(b"\x1b[0m | ");
         }
-    } else if entry.trace_id.is_empty() {
-        write_ts_human(entry.ts_millis, buf);
-        let _ = write!(
-            buf,
-            " | {:<8} | pid={} | {} - {}",
-            entry.level, entry.pid, entry.logger_name, entry.message
-        );
+        buf.extend_from_slice(b"\x1b[36m");
+        buf.extend_from_slice(entry.logger_name.as_bytes());
+        buf.extend_from_slice(b"\x1b[0m - ");
+        buf.extend_from_slice(lc);
+        buf.extend_from_slice(entry.message.as_bytes());
+        buf.extend_from_slice(b"\x1b[0m");
     } else {
         write_ts_human(entry.ts_millis, buf);
-        let _ = write!(
-            buf,
-            " | {:<8} | pid={} | trace={} | {} - {}",
-            entry.level, entry.pid, entry.trace_id, entry.logger_name, entry.message
-        );
+        buf.extend_from_slice(b" | ");
+        push_level_padded(buf, &entry.level);
+        buf.extend_from_slice(b" | pid=");
+        push_u32(buf, entry.pid);
+        buf.extend_from_slice(b" | ");
+        if !entry.trace_id.is_empty() {
+            buf.extend_from_slice(b"trace=");
+            buf.extend_from_slice(entry.trace_id.as_bytes());
+            buf.extend_from_slice(b" | ");
+        }
+        buf.extend_from_slice(entry.logger_name.as_bytes());
+        buf.extend_from_slice(b" - ");
+        buf.extend_from_slice(entry.message.as_bytes());
     }
     for (k, v) in &entry.fields {
-        let _ = write!(buf, " {k}=");
+        buf.push(b' ');
+        buf.extend_from_slice(k.as_bytes());
+        buf.push(b'=');
         match v {
             FieldValue::Str(s) => buf.extend_from_slice(s.as_bytes()),
-            FieldValue::Int(i) => {
-                let _ = write!(buf, "{i}");
-            }
+            FieldValue::Int(i) => push_i64(buf, *i),
             FieldValue::Float(f) => {
                 let _ = write!(buf, "{f}");
             }
@@ -1445,41 +1586,49 @@ pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) 
         entry.message.as_str()
     };
     if colorize {
-        let lc = level_ansi(entry.levelno);
+        let lc = level_ansi(entry.levelno).as_bytes();
         buf.extend_from_slice(b"\x1b[32m");
         write_ts_human(entry.ts_millis, buf);
-        let _ = write!(
-            buf,
-            "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
-            entry.levelname, entry.pid
-        );
+        buf.extend_from_slice(b"\x1b[0m | ");
+        buf.extend_from_slice(lc);
+        push_level_padded(buf, &entry.levelname);
+        buf.extend_from_slice(b"\x1b[0m | \x1b[2mpid=");
+        push_u32(buf, entry.pid);
+        buf.extend_from_slice(b"\x1b[0m | ");
         if !entry.trace_id.is_empty() {
-            let _ = write!(buf, "\x1b[36mtrace={}\x1b[0m | ", entry.trace_id);
+            buf.extend_from_slice(b"\x1b[36mtrace=");
+            buf.extend_from_slice(entry.trace_id.as_bytes());
+            buf.extend_from_slice(b"\x1b[0m | ");
         }
+        buf.extend_from_slice(b"\x1b[36m");
+        buf.extend_from_slice(entry.logger_name.as_bytes());
         if entry.lineno > 0 {
-            let _ = write!(
-                buf,
-                "\x1b[36m{}:{}\x1b[0m - {lc}{msg}\x1b[0m",
-                entry.logger_name, entry.lineno
-            );
-        } else {
-            let _ = write!(
-                buf,
-                "\x1b[36m{}\x1b[0m - {lc}{msg}\x1b[0m",
-                entry.logger_name
-            );
+            buf.push(b':');
+            push_u32(buf, entry.lineno);
         }
+        buf.extend_from_slice(b"\x1b[0m - ");
+        buf.extend_from_slice(lc);
+        buf.extend_from_slice(msg.as_bytes());
+        buf.extend_from_slice(b"\x1b[0m");
     } else {
         write_ts_human(entry.ts_millis, buf);
-        let _ = write!(buf, " | {:<8} | pid={} | ", entry.levelname, entry.pid);
+        buf.extend_from_slice(b" | ");
+        push_level_padded(buf, &entry.levelname);
+        buf.extend_from_slice(b" | pid=");
+        push_u32(buf, entry.pid);
+        buf.extend_from_slice(b" | ");
         if !entry.trace_id.is_empty() {
-            let _ = write!(buf, "trace={} | ", entry.trace_id);
+            buf.extend_from_slice(b"trace=");
+            buf.extend_from_slice(entry.trace_id.as_bytes());
+            buf.extend_from_slice(b" | ");
         }
+        buf.extend_from_slice(entry.logger_name.as_bytes());
         if entry.lineno > 0 {
-            let _ = write!(buf, "{}:{} - {msg}", entry.logger_name, entry.lineno);
-        } else {
-            let _ = write!(buf, "{} - {msg}", entry.logger_name);
+            buf.push(b':');
+            push_u32(buf, entry.lineno);
         }
+        buf.extend_from_slice(b" - ");
+        buf.extend_from_slice(msg.as_bytes());
     }
     if let Some(exc) = &entry.exc_text {
         if !exc.is_empty() {
@@ -1754,8 +1903,8 @@ mod tests {
         let entry = RecordLog {
             ts_millis: 1_766_000_000_123,
             levelno: 40,
-            levelname: "ERROR".to_string(),
-            logger_name: "app.api".to_string(),
+            levelname: "ERROR".into(),
+            logger_name: "app.api".into(),
             lineno: 0,
             pid: 777,
             trace_id: "tx-abc".to_string(),
@@ -1783,8 +1932,8 @@ mod tests {
         let rec = RecordLog {
             ts_millis: 1_766_000_000_000,
             levelno: 20,
-            levelname: "INFO".to_string(),
-            logger_name: "svc.core".to_string(),
+            levelname: "INFO".into(),
+            logger_name: "svc.core".into(),
             lineno: 55,
             pid: 12,
             trace_id: String::new(),
@@ -1803,8 +1952,8 @@ mod tests {
         let st = StructuredLog {
             ts_millis: 1_766_000_000_000,
             levelno: 20,
-            level: "INFO".to_string(),
-            logger_name: "svc.pay".to_string(),
+            level: "INFO".into(),
+            logger_name: "svc.pay".into(),
             pid: 12,
             trace_id: "tr-1".to_string(),
             message: "paid".to_string(),

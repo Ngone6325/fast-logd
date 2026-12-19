@@ -1,5 +1,6 @@
 mod frame;
 
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -16,6 +17,20 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
 
 use crate::frame::{caller_lineno, format_logging_message, read_contextvar_str};
+
+#[inline]
+fn intern_level(level: &str) -> Cow<'static, str> {
+    match level {
+        "TRACE" => Cow::Borrowed("TRACE"),
+        "DEBUG" => Cow::Borrowed("DEBUG"),
+        "INFO" => Cow::Borrowed("INFO"),
+        "SUCCESS" => Cow::Borrowed("SUCCESS"),
+        "WARNING" => Cow::Borrowed("WARNING"),
+        "ERROR" => Cow::Borrowed("ERROR"),
+        "CRITICAL" => Cow::Borrowed("CRITICAL"),
+        other => Cow::Owned(other.to_string()),
+    }
+}
 
 /// Generate a 32-char unique hex trace ID using a process-unique prefix + atomic counter.
 #[pyfunction]
@@ -277,8 +292,8 @@ impl LogClient {
         let entry = RecordLog {
             ts_millis: now_millis(),
             levelno,
-            levelname: levelname.to_string(),
-            logger_name: logger_name.to_string(),
+            levelname: intern_level(levelname),
+            logger_name: Cow::Owned(logger_name.to_string()),
             lineno,
             pid: self.inner.current_pid(),
             trace_id: resolved_trace_id,
@@ -315,8 +330,8 @@ impl LogClient {
         let entry = RecordLog {
             ts_millis: now_millis(),
             levelno,
-            levelname: levelname.to_string(),
-            logger_name: logger_name.to_string(),
+            levelname: intern_level(levelname),
+            logger_name: Cow::Owned(logger_name.to_string()),
             lineno,
             pid: self.inner.current_pid(),
             trace_id: trace_id.to_string(),
@@ -704,8 +719,8 @@ impl LogClient {
         let entry = StructuredLog {
             ts_millis: now_millis(),
             levelno,
-            level: level.to_string(),
-            logger_name: resolved_logger,
+            level: intern_level(level),
+            logger_name: Cow::Owned(resolved_logger),
             pid: self.inner.current_pid(),
             trace_id: resolved_trace_id,
             message: message.to_string(),

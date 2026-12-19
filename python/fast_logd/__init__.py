@@ -30,7 +30,7 @@ from .config import (
 
 from .daemon import default_auto_spawn_addr, ensure_daemon, find_daemon_binary
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 __all__ = [
     "__version__",
