@@ -575,8 +575,13 @@ class InterceptHandler(logging.Handler):
         self._client.flush(2000)
 
     def close(self) -> None:
-        self._client.close(2000)
-        super().close()
+        # Never close the shared `LogClient` here: `logging.config.dictConfig()` (called by
+        # Uvicorn / Gunicorn / Django / Flask) invokes `handler.close()` when replacing handlers.
+        # Lifecycle shutdown is owned by `fast_logd.close()`, `atexit`, or framework lifespan.
+        try:
+            self._client.flush(2000)
+        finally:
+            super().close()
 
 
 def _sync_stdlib_logging(client: LogClient) -> None:

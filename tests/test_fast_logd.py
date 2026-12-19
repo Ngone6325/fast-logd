@@ -1277,3 +1277,37 @@ def test_redactor_and_client_default_redact_config(daemon: DaemonHandle) -> None
 
     r3 = rows["override-empty"]
     assert r3["token"] == "visible-tok"
+
+
+def test_dict_config_does_not_close_shared_log_client(daemon: DaemonHandle) -> None:
+    """`logging.config.dictConfig()` calls `InterceptHandler.close()` and must NOT kill `LogClient`."""
+    import logging.config
+
+    json_log = daemon.log_dir / "dictconfig_survives.jsonl"
+    client = fast_logd.configure(
+        addr=daemon.addr,
+        console=False,
+        file=json_log,
+        serialize=True,
+    )
+    assert client.emit_event(20, "INFO", "asgi.access", "before-dictconfig", trace_id="t1")
+
+    # Simulate Uvicorn / Gunicorn / Django / Flask calling `dictConfig()` after `configure()`.
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "handlers": {"null": {"class": "logging.NullHandler"}},
+            "root": {"level": "INFO", "handlers": ["null"]},
+        }
+    )
+
+    assert client.emit_event(20, "INFO", "asgi.access", "after-dictconfig", trace_id="t2")
+    assert client.flush(3000)
+
+    st = client.stats()
+    assert st["enqueued"] == 2
+    assert st["dropped"] == 0
+
+    msgs = [json.loads(line)["msg"] for line in json_log.read_text(encoding="utf-8").splitlines()]
+    assert msgs == ["before-dictconfig", "after-dictconfig"]
