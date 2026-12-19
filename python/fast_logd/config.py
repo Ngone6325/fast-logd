@@ -58,6 +58,10 @@ _LEVEL_NAME_MAP = {
     50: "CRITICAL",
 }
 
+# Register Loguru-compatible TRACE / SUCCESS level names so stdlib fallback `_log()` emits them cleanly.
+logging.addLevelName(5, "TRACE")
+logging.addLevelName(25, "SUCCESS")
+
 
 def _atexit_close() -> None:
     client = _GLOBAL_CLIENT
@@ -274,6 +278,33 @@ class FastLogger(logging.Logger):
     _fast_trace_getter: Optional[Callable[[], str]] = None
     _fast_clean_traceback: bool = True
 
+    def trace(
+        self,
+        msg: Any,
+        *args: Any,
+        exc_info: Any = None,
+        stacklevel: int = 1,
+        **kwargs: Any,
+    ) -> None:
+        emit = self._fast_emit
+        if emit is not None and not self.disabled and not kwargs:
+            if 5 < self._fast_min_level or 5 < self.level:
+                return
+            exc_text = (
+                format_exc_info(exc_info, clean_traceback=self._fast_clean_traceback)
+                if exc_info
+                else None
+            )
+            tid = (
+                None
+                if self._fast_has_ctx_var
+                else (self._fast_trace_getter() if self._fast_trace_getter else "")
+            )
+            emit(5, "TRACE", self.name, msg, args, tid, exc_text, stacklevel)
+            return
+        if self.isEnabledFor(5):
+            self._log(5, msg, args, exc_info=exc_info, stacklevel=stacklevel, **kwargs)
+
     def debug(
         self,
         msg: Any,
@@ -327,6 +358,33 @@ class FastLogger(logging.Logger):
             return
         if self.isEnabledFor(20):
             self._log(20, msg, args, exc_info=exc_info, stacklevel=stacklevel, **kwargs)
+
+    def success(
+        self,
+        msg: Any,
+        *args: Any,
+        exc_info: Any = None,
+        stacklevel: int = 1,
+        **kwargs: Any,
+    ) -> None:
+        emit = self._fast_emit
+        if emit is not None and not self.disabled and not kwargs:
+            if 25 < self._fast_min_level or 25 < self.level:
+                return
+            exc_text = (
+                format_exc_info(exc_info, clean_traceback=self._fast_clean_traceback)
+                if exc_info
+                else None
+            )
+            tid = (
+                None
+                if self._fast_has_ctx_var
+                else (self._fast_trace_getter() if self._fast_trace_getter else "")
+            )
+            emit(25, "SUCCESS", self.name, msg, args, tid, exc_text, stacklevel)
+            return
+        if self.isEnabledFor(25):
+            self._log(25, msg, args, exc_info=exc_info, stacklevel=stacklevel, **kwargs)
 
     def warning(
         self,

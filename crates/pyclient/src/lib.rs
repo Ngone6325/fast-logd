@@ -529,6 +529,16 @@ impl LogClient {
     }
 
     #[pyo3(signature = (message, **kwargs))]
+    fn trace(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "TRACE", message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
     fn debug(
         &self,
         py: Python<'_>,
@@ -546,6 +556,16 @@ impl LogClient {
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<bool> {
         self.enqueue_structured(py, "INFO", message, kwargs)
+    }
+
+    #[pyo3(signature = (message, **kwargs))]
+    fn success(
+        &self,
+        py: Python<'_>,
+        message: &str,
+        kwargs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<bool> {
+        self.enqueue_structured(py, "SUCCESS", message, kwargs)
     }
 
     #[pyo3(signature = (message, **kwargs))]

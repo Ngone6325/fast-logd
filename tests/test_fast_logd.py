@@ -948,3 +948,49 @@ def test_unix_domain_socket_zero_port(tmp_path: Path) -> None:
 
         assert not sock_path.exists()
         assert not addr_file.exists()
+
+
+def test_trace_and_success_dedicated_methods(daemon: DaemonHandle) -> None:
+    """Dedicated `trace()` and `success()` work on both `FastLogger` and `LogClient`."""
+    text_log = daemon.log_dir / "trace_success.log"
+    json_log = daemon.log_dir / "trace_success.jsonl"
+
+    client = fast_logd.configure(addr=daemon.addr, console=False)
+    fast_logd.add_file(text_log, level="TRACE")
+    fast_logd.add_file(json_log, level="SUCCESS", serialize=True)
+
+    lg = logging.getLogger("levels.custom")
+    assert isinstance(lg, fast_logd.FastLogger)
+    trace_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+    lg.trace("fine-grained step=%d", 1)
+    success_line = inspect.currentframe().f_lineno + 1  # type: ignore[union-attr]
+    lg.success("order=%d settled", 99)
+    # Fallback stdlib `_log()` path via `extra=` preserves TRACE / SUCCESS level names.
+    lg.trace("fallback-trace", extra={"k": "v"})
+    lg.success("fallback-success", extra={"k": "v"})
+
+    # Direct `LogClient` structured helpers.
+    client.trace("client-trace", step=2)
+    client.success("client-success", amount=88.5)
+
+    assert client.flush(3000)
+
+    text = text_log.read_text(encoding="utf-8")
+    assert f"TRACE    | pid=" in text and f"levels.custom:{trace_line} - fine-grained step=1" in text
+    assert f"SUCCESS  | pid=" in text and f"levels.custom:{success_line} - order=99 settled" in text
+    assert "TRACE    |" in text and "fallback-trace" in text
+    assert "SUCCESS  |" in text and "fallback-success" in text
+    assert "client-trace step=2" in text
+    assert "client-success amount=88.5" in text
+
+    rows = [json.loads(line) for line in json_log.read_text(encoding="utf-8").splitlines()]
+    msgs = {r["msg"]: r for r in rows}
+    # TRACE (5) and INFO (20) are filtered out by SUCCESS (25) sink.
+    assert "fine-grained step=1" not in msgs
+    assert "fallback-trace" not in msgs
+    assert "client-trace" not in msgs
+    assert msgs["order=99 settled"]["level"] == "SUCCESS"
+    assert msgs["order=99 settled"]["line"] == success_line
+    assert msgs["fallback-success"]["level"] == "SUCCESS"
+    assert msgs["client-success"]["level"] == "SUCCESS"
+    assert msgs["client-success"]["amount"] == 88.5
