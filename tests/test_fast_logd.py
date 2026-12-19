@@ -1171,3 +1171,33 @@ def test_auto_spawn_reuses_single_daemon_and_cleans_up(tmp_path: Path, monkeypat
     while time.monotonic() < deadline and _probe_endpoint(spawned_addr):
         time.sleep(0.05)
     assert not _probe_endpoint(spawned_addr), f"auto-spawned daemon still reachable at {spawned_addr}"
+
+
+def test_log_client_structured_early_filter_fast_path(daemon: DaemonHandle) -> None:
+    """`LogClient.debug/info` short-circuit cleanly on level and `logger`/`logger_name` filters."""
+    out_log = daemon.log_dir / "structured_filter.log"
+    client = fast_logd.configure(
+        addr=daemon.addr,
+        console=False,
+        file=out_log,
+        level="INFO",
+        filters=["noisy"],
+    )
+
+    assert client.trace("skip-trace", step=1) is False
+    assert client.debug("skip-debug", step=2) is False
+    assert client.info("skip-noisy", logger_name="noisy.sub", step=3) is False
+    assert client.info("skip-last-wins", logger="ok.sub", logger_name="noisy.sub", step=4) is False
+    assert client.info("keep-last-wins", logger="noisy.sub", logger_name="ok.sub", step=5) is True
+
+    st = client.stats()
+    assert st["filtered"] == 4
+    assert st["enqueued"] == 1
+    assert client.flush(3000)
+
+    text = out_log.read_text(encoding="utf-8")
+    assert "skip-trace" not in text
+    assert "skip-debug" not in text
+    assert "skip-noisy" not in text
+    assert "skip-last-wins" not in text
+    assert "keep-last-wins step=5" in text

@@ -660,14 +660,39 @@ impl LogClient {
         kwargs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<bool> {
         let levelno = parse_level_name(level);
+        if levelno < self.inner.min_level() {
+            self.inner.stats().filtered.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+
         let mut fields = match kwargs {
             Some(dict) => Vec::with_capacity(dict.len()),
             None => Vec::new(),
         };
         let mut trace_id: Option<String> = None;
-        let mut logger_name = "app".to_string();
+        let mut logger_name: Option<String> = None;
 
         if let Some(dict) = kwargs {
+            // If any sink defines prefix filters, resolve `logger`/`logger_name` first so
+            // filtered events skip extracting field values, reading ContextVar, and clock calls.
+            if !self.inner.is_enabled(levelno, "app") {
+                for (k, v) in dict.iter() {
+                    if let Ok(key) = k.extract::<String>() {
+                        if key == "logger_name" || key == "logger" {
+                            if let Ok(s) = v.extract::<String>() {
+                                logger_name = Some(s);
+                            }
+                        }
+                    }
+                }
+                let check_name = logger_name.as_deref().unwrap_or("app");
+                if !self.inner.is_enabled(levelno, check_name) {
+                    self.inner.stats().filtered.fetch_add(1, Ordering::Relaxed);
+                    return Ok(false);
+                }
+                logger_name = None;
+            }
+
             for (k, v) in dict.iter() {
                 let key = k.extract::<String>()?;
                 if key == "trace_id" || key == "uid" {
@@ -677,13 +702,19 @@ impl LogClient {
                     }
                 } else if key == "logger_name" || key == "logger" {
                     if let Ok(s) = v.extract::<String>() {
-                        logger_name = s;
+                        logger_name = Some(s);
                         continue;
                     }
                 }
                 let val = extract_field_value(&v)?;
                 fields.push((key, val));
             }
+        }
+
+        let resolved_logger = logger_name.unwrap_or_else(|| "app".to_string());
+        if !self.inner.is_enabled(levelno, &resolved_logger) {
+            self.inner.stats().filtered.fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
         }
 
         let resolved_trace_id = match trace_id {
@@ -695,7 +726,7 @@ impl LogClient {
             ts_millis: now_millis(),
             levelno,
             level: level.to_string(),
-            logger_name,
+            logger_name: resolved_logger,
             pid: self.inner.current_pid(),
             trace_id: resolved_trace_id,
             message: message.to_string(),
