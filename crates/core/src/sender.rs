@@ -272,6 +272,71 @@ impl AsyncBatchSender {
         self.try_send(ClientMsg::Event(entry), levelno)
     }
 
+    /// Blocking backpressure variant of [`Self::try_enqueue_raw`]: waits when the queue is full
+    /// instead of dropping messages (returns `false` only if the sender has already shut down).
+    #[inline]
+    pub fn enqueue_raw(&self, sink_id: u16, line: String) -> bool {
+        let _ = self.current_pid();
+        self.send_blocking(ClientMsg::RawLine { sink_id, line }, 20)
+    }
+
+    /// Blocking backpressure variant of [`Self::try_enqueue_structured`]: waits when the queue is
+    /// full instead of dropping messages (still drops filtered events immediately).
+    #[inline]
+    pub fn enqueue_structured(&self, entry: StructuredLog) -> bool {
+        let _ = self.current_pid();
+        if !self
+            .filter_index
+            .accepts_any(entry.levelno, &entry.logger_name)
+        {
+            self.stats.filtered.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let levelno = entry.levelno;
+        self.send_blocking(ClientMsg::Structured(entry), levelno)
+    }
+
+    /// Blocking backpressure variant of [`Self::try_enqueue_record`]: waits when the queue is full
+    /// instead of dropping messages (ideal for pure-Rust batch jobs and multi-thread bursts).
+    #[inline]
+    pub fn enqueue_record(&self, entry: RecordLog) -> bool {
+        let _ = self.current_pid();
+        let levelno = entry.levelno;
+        self.send_blocking(ClientMsg::Record(entry), levelno)
+    }
+
+    /// Blocking backpressure variant of [`Self::try_enqueue_event`]: waits when the queue is full
+    /// instead of dropping messages.
+    #[inline]
+    pub fn enqueue_event(&self, entry: EventLog) -> bool {
+        let _ = self.current_pid();
+        let levelno = entry.levelno;
+        self.send_blocking(ClientMsg::Event(entry), levelno)
+    }
+
+    #[inline]
+    fn send_blocking(&self, msg: ClientMsg, levelno: u8) -> bool {
+        // Clone the sender and release the RwLock before blocking so concurrent `close()` or
+        // post-fork runtime replacement cannot deadlock against a full queue.
+        let tx = match self.runtime.read() {
+            Ok(rt) => rt.tx.clone(),
+            Err(_) => return false,
+        };
+        match tx.send(msg) {
+            Ok(()) => {
+                self.stats.enqueued.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(crossbeam_channel::SendError(rejected)) => {
+                self.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                if self.config.fallback_stderr_on_error && levelno >= 40 {
+                    self.emit_error_fallback(&rejected);
+                }
+                false
+            }
+        }
+    }
+
     #[inline]
     fn try_send(&self, msg: ClientMsg, levelno: u8) -> bool {
         let res = match self.runtime.read() {
@@ -1152,30 +1217,122 @@ fn append_raw_line(line: &str, buf: &mut Vec<u8>) {
     }
 }
 
-#[inline]
-fn format_ts_iso(ts_millis: i64) -> String {
-    DateTime::from_timestamp_millis(ts_millis)
-        .map(|dt| {
-            dt.with_timezone(&Local)
-                .to_rfc3339_opts(SecondsFormat::Millis, true)
-        })
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+struct TsCache {
+    human_sec: i64,
+    human_prefix: [u8; 20],
+    iso_sec: i64,
+    iso_prefix: [u8; 20],
+    iso_suffix: [u8; 8],
+    iso_suffix_len: u8,
+}
+
+impl TsCache {
+    const fn empty() -> Self {
+        Self {
+            human_sec: i64::MIN,
+            human_prefix: *b"1970-01-01 00:00:00.",
+            iso_sec: i64::MIN,
+            iso_prefix: *b"1970-01-01T00:00:00.",
+            iso_suffix: *b"Z\0\0\0\0\0\0\0",
+            iso_suffix_len: 1,
+        }
+    }
+}
+
+thread_local! {
+    static TS_CACHE: std::cell::RefCell<TsCache> =
+        const { std::cell::RefCell::new(TsCache::empty()) };
 }
 
 #[inline]
-fn format_ts_human(ts_millis: i64) -> String {
-    DateTime::from_timestamp_millis(ts_millis)
-        .map(|dt| {
-            dt.with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M:%S%.3f")
-                .to_string()
-        })
-        .unwrap_or_else(|| "1970-01-01 00:00:00.000".to_string())
+fn push_millis3(buf: &mut Vec<u8>, ms: i64) {
+    let m = ms as u32;
+    let digits = [
+        b'0' + (m / 100) as u8,
+        b'0' + ((m / 10) % 10) as u8,
+        b'0' + (m % 10) as u8,
+    ];
+    buf.extend_from_slice(&digits);
+}
+
+#[inline]
+pub(crate) fn write_ts_iso(ts_millis: i64, buf: &mut Vec<u8>) {
+    let sec = ts_millis.div_euclid(1000);
+    let ms = ts_millis.rem_euclid(1000);
+    TS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.iso_sec != sec {
+            if let Some(dt) = DateTime::from_timestamp(sec, 0) {
+                let s = dt
+                    .with_timezone(&Local)
+                    .to_rfc3339_opts(SecondsFormat::Secs, true);
+                let bytes = s.as_bytes();
+                let suffix_len = bytes.len().saturating_sub(19);
+                if bytes.len() >= 20 && suffix_len <= cache.iso_suffix.len() {
+                    cache.iso_prefix[..19].copy_from_slice(&bytes[..19]);
+                    cache.iso_prefix[19] = b'.';
+                    cache.iso_suffix[..suffix_len].copy_from_slice(&bytes[19..]);
+                    cache.iso_suffix_len = suffix_len as u8;
+                    cache.iso_sec = sec;
+                } else {
+                    if let Some(dt_ms) = DateTime::from_timestamp_millis(ts_millis) {
+                        buf.extend_from_slice(
+                            dt_ms
+                                .with_timezone(&Local)
+                                .to_rfc3339_opts(SecondsFormat::Millis, true)
+                                .as_bytes(),
+                        );
+                    } else {
+                        buf.extend_from_slice(b"1970-01-01T00:00:00.000Z");
+                    }
+                    return;
+                }
+            } else {
+                buf.extend_from_slice(b"1970-01-01T00:00:00.000Z");
+                return;
+            }
+        }
+        buf.extend_from_slice(&cache.iso_prefix);
+        push_millis3(buf, ms);
+        buf.extend_from_slice(&cache.iso_suffix[..cache.iso_suffix_len as usize]);
+    });
+}
+
+#[inline]
+pub(crate) fn write_ts_human(ts_millis: i64, buf: &mut Vec<u8>) {
+    let sec = ts_millis.div_euclid(1000);
+    let ms = ts_millis.rem_euclid(1000);
+    TS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.human_sec != sec {
+            if let Some(dt) = DateTime::from_timestamp(sec, 0) {
+                let s = dt
+                    .with_timezone(&Local)
+                    .format("%Y-%m-%d %H:%M:%S.")
+                    .to_string();
+                let bytes = s.as_bytes();
+                if bytes.len() == 20 {
+                    cache.human_prefix.copy_from_slice(bytes);
+                    cache.human_sec = sec;
+                } else {
+                    buf.extend_from_slice(bytes);
+                    push_millis3(buf, ms);
+                    return;
+                }
+            } else {
+                buf.extend_from_slice(b"1970-01-01 00:00:00.000");
+                return;
+            }
+        }
+        buf.extend_from_slice(&cache.human_prefix);
+        push_millis3(buf, ms);
+    });
 }
 
 pub fn format_structured_json(entry: &StructuredLog, buf: &mut Vec<u8>) {
-    let ts = format_ts_iso(entry.ts_millis);
-    let _ = write!(buf, "{{\"ts\":\"{ts}\",\"level\":");
+    buf.extend_from_slice(b"{\"ts\":\"");
+    write_ts_iso(entry.ts_millis, buf);
+    buf.extend_from_slice(b"\",\"level\":");
     let _ = serde_json::to_writer(&mut *buf, &entry.level);
     let _ = write!(buf, ",\"pid\":{}", entry.pid);
     if !entry.trace_id.is_empty() {
@@ -1230,32 +1387,35 @@ fn level_ansi(levelno: u8) -> &'static str {
 }
 
 pub fn format_structured_text(entry: &StructuredLog, colorize: bool, buf: &mut Vec<u8>) {
-    let ts = format_ts_human(entry.ts_millis);
     if colorize {
         let lc = level_ansi(entry.levelno);
+        buf.extend_from_slice(b"\x1b[32m");
+        write_ts_human(entry.ts_millis, buf);
         if entry.trace_id.is_empty() {
             let _ = write!(
                 buf,
-                "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
+                "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
                 entry.level, entry.pid, entry.logger_name, entry.message
             );
         } else {
             let _ = write!(
                 buf,
-                "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36mtrace={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
+                "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | \x1b[36mtrace={}\x1b[0m | \x1b[36m{}\x1b[0m - {lc}{}\x1b[0m",
                 entry.level, entry.pid, entry.trace_id, entry.logger_name, entry.message
             );
         }
     } else if entry.trace_id.is_empty() {
+        write_ts_human(entry.ts_millis, buf);
         let _ = write!(
             buf,
-            "{ts} | {:<8} | pid={} | {} - {}",
+            " | {:<8} | pid={} | {} - {}",
             entry.level, entry.pid, entry.logger_name, entry.message
         );
     } else {
+        write_ts_human(entry.ts_millis, buf);
         let _ = write!(
             buf,
-            "{ts} | {:<8} | pid={} | trace={} | {} - {}",
+            " | {:<8} | pid={} | trace={} | {} - {}",
             entry.level, entry.pid, entry.trace_id, entry.logger_name, entry.message
         );
     }
@@ -1279,7 +1439,6 @@ pub fn format_structured_text(entry: &StructuredLog, colorize: bool, buf: &mut V
 }
 
 pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) {
-    let ts = format_ts_human(entry.ts_millis);
     let msg = if entry.exc_text.is_some() {
         entry.message.trim_end_matches(['\r', '\n'])
     } else {
@@ -1287,9 +1446,11 @@ pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) 
     };
     if colorize {
         let lc = level_ansi(entry.levelno);
+        buf.extend_from_slice(b"\x1b[32m");
+        write_ts_human(entry.ts_millis, buf);
         let _ = write!(
             buf,
-            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
+            "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
             entry.levelname, entry.pid
         );
         if !entry.trace_id.is_empty() {
@@ -1309,7 +1470,8 @@ pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) 
             );
         }
     } else {
-        let _ = write!(buf, "{ts} | {:<8} | pid={} | ", entry.levelname, entry.pid);
+        write_ts_human(entry.ts_millis, buf);
+        let _ = write!(buf, " | {:<8} | pid={} | ", entry.levelname, entry.pid);
         if !entry.trace_id.is_empty() {
             let _ = write!(buf, "trace={} | ", entry.trace_id);
         }
@@ -1331,8 +1493,9 @@ pub fn format_record_text(entry: &RecordLog, colorize: bool, buf: &mut Vec<u8>) 
 }
 
 pub fn format_record_json(entry: &RecordLog, buf: &mut Vec<u8>) {
-    let ts = format_ts_iso(entry.ts_millis);
-    let _ = write!(buf, "{{\"ts\":\"{ts}\",\"level\":");
+    buf.extend_from_slice(b"{\"ts\":\"");
+    write_ts_iso(entry.ts_millis, buf);
+    buf.extend_from_slice(b"\",\"level\":");
     let _ = serde_json::to_writer(&mut *buf, &entry.levelname);
     let _ = write!(buf, ",\"pid\":{}", entry.pid);
     if !entry.trace_id.is_empty() {
@@ -1473,13 +1636,14 @@ fn format_event_text(
     colorize: bool,
     buf: &mut Vec<u8>,
 ) {
-    let ts = format_ts_human(entry.ts_millis);
     let display_msg = build_event_display_message(entry, prepared);
     if colorize {
         let lc = level_ansi(entry.levelno);
+        buf.extend_from_slice(b"\x1b[32m");
+        write_ts_human(entry.ts_millis, buf);
         let _ = write!(
             buf,
-            "\x1b[32m{ts}\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
+            "\x1b[0m | {lc}{:<8}\x1b[0m | \x1b[2mpid={}\x1b[0m | ",
             entry.levelname, entry.pid
         );
         if !entry.trace_id.is_empty() {
@@ -1491,7 +1655,8 @@ fn format_event_text(
             entry.logger_name
         );
     } else {
-        let _ = write!(buf, "{ts} | {:<8} | pid={} | ", entry.levelname, entry.pid);
+        write_ts_human(entry.ts_millis, buf);
+        let _ = write!(buf, " | {:<8} | pid={} | ", entry.levelname, entry.pid);
         if !entry.trace_id.is_empty() {
             let _ = write!(buf, "trace={} | ", entry.trace_id);
         }
@@ -1509,8 +1674,9 @@ fn format_event_text(
 }
 
 fn format_event_json(entry: &EventLog, prepared: &PreparedEvent, buf: &mut Vec<u8>) {
-    let ts = format_ts_iso(entry.ts_millis);
-    let _ = write!(buf, "{{\"ts\":\"{ts}\",\"level\":");
+    buf.extend_from_slice(b"{\"ts\":\"");
+    write_ts_iso(entry.ts_millis, buf);
+    buf.extend_from_slice(b"\",\"level\":");
     let _ = serde_json::to_writer(&mut *buf, &entry.levelname);
     let _ = write!(buf, ",\"pid\":{}", entry.pid);
     if !entry.trace_id.is_empty() {
@@ -1759,5 +1925,83 @@ mod tests {
             ts.contains("response_body={\"access_token\":\"******\",\"ok\":true}")
                 || ts.contains("response_body={\"ok\":true,\"access_token\":\"******\"}")
         );
+    }
+
+    #[test]
+    fn ts_cache_matches_chrono_across_seconds_and_millis() {
+        let base_ms = 1_797_644_926_000i64;
+        let samples = [
+            base_ms,
+            base_ms + 7,
+            base_ms + 123,
+            base_ms + 999,
+            base_ms + 1000,
+            base_ms + 1005,
+            base_ms - 1,
+            -1,
+            -1001,
+        ];
+        for ts_ms in samples {
+            let expected_dt = DateTime::from_timestamp_millis(ts_ms)
+                .unwrap()
+                .with_timezone(&Local);
+            let expected_human = expected_dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+            let expected_iso = expected_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
+
+            let mut hbuf = Vec::new();
+            write_ts_human(ts_ms, &mut hbuf);
+            assert_eq!(
+                String::from_utf8(hbuf).unwrap(),
+                expected_human,
+                "human mismatch at {ts_ms}"
+            );
+
+            let mut ibuf = Vec::new();
+            write_ts_iso(ts_ms, &mut ibuf);
+            assert_eq!(
+                String::from_utf8(ibuf).unwrap(),
+                expected_iso,
+                "iso mismatch at {ts_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocking_enqueue_record_delivers_all_messages_under_small_queue() {
+        let sender = AsyncBatchSender::spawn(SenderConfig {
+            addr: "127.0.0.1:1".to_string(),
+            queue_capacity: 64,
+            batch_bytes: 4096,
+            flush_interval: Duration::from_millis(5),
+            connect_timeout: Duration::from_millis(100),
+            fallback_stderr_on_error: false,
+        })
+        .unwrap();
+        // Register an INFO stdout sink so DEBUG records exercise full routing without printing or connecting.
+        sender.add_sink(
+            SinkTarget::Stdout,
+            20,
+            vec![],
+            FormatStyle::Text,
+            false,
+            None,
+        );
+        let total = 2_000u64;
+        for i in 0..total {
+            assert!(sender.enqueue_record(RecordLog {
+                ts_millis: now_millis(),
+                levelno: 10,
+                levelname: "DEBUG".into(),
+                logger_name: "bp.test".into(),
+                lineno: i as u32,
+                pid: std::process::id(),
+                trace_id: String::new(),
+                message: format!("msg={i}"),
+                exc_text: None,
+            }));
+        }
+        assert!(sender.close(Duration::from_secs(5)));
+        assert_eq!(sender.stats().enqueued.load(Ordering::Relaxed), total);
+        assert_eq!(sender.stats().dropped.load(Ordering::Relaxed), 0);
     }
 }

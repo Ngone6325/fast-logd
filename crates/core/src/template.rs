@@ -204,12 +204,16 @@ impl CompiledTemplate {
                     }
                 }
                 TemplateToken::Time(fmt) => {
-                    let dt = *dt_cache.get_or_insert_with(|| {
-                        DateTime::from_timestamp_millis(ctx.ts_millis)
-                            .map(|d| d.with_timezone(&Local))
-                            .unwrap_or_else(Local::now)
-                    });
-                    let _ = write!(buf, "{}", dt.format(fmt));
+                    if fmt == "%Y-%m-%d %H:%M:%S%.3f" {
+                        crate::sender::write_ts_human(ctx.ts_millis, buf);
+                    } else {
+                        let dt = *dt_cache.get_or_insert_with(|| {
+                            DateTime::from_timestamp_millis(ctx.ts_millis)
+                                .map(|d| d.with_timezone(&Local))
+                                .unwrap_or_else(Local::now)
+                        });
+                        let _ = write!(buf, "{}", dt.format(fmt));
+                    }
                 }
                 TemplateToken::Level(align) => write_aligned(buf, ctx.levelname, *align),
                 TemplateToken::LevelNo(align) => {
