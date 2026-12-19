@@ -130,6 +130,81 @@ pub fn redact_json_bytes(raw: &[u8], redact_keys_lower: &[String], mask: &str) -
     process_raw_payload(raw, 0, redact_keys_lower, mask).to_compact_string()
 }
 
+/// Redact credentials (`user:pass@host`) and sensitive query parameters inside a full URL,
+/// relative target (`/path?token=...`), or bare query string (`token=...&a=1`).
+pub fn redact_url_str(url: &str, redact_keys_lower: &[String], mask: &str) -> String {
+    if redact_keys_lower.is_empty() || url.is_empty() {
+        return url.to_string();
+    }
+
+    let (without_frag, frag_opt) = match url.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (url, None),
+    };
+
+    let (base, query_opt) = match without_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (without_frag, None),
+    };
+
+    if query_opt.is_none()
+        && !base.contains("://")
+        && !base.starts_with('/')
+        && looks_like_form_urlencoded(base)
+    {
+        let mut out = redact_form_urlencoded(base, redact_keys_lower, mask);
+        if let Some(frag) = frag_opt {
+            out.push('#');
+            out.push_str(frag);
+        }
+        return out;
+    }
+
+    let redacted_base = redact_url_userinfo(base, mask);
+    let mut out = String::with_capacity(url.len() + 16);
+    out.push_str(&redacted_base);
+    if let Some(query) = query_opt {
+        out.push('?');
+        out.push_str(&redact_form_urlencoded(query, redact_keys_lower, mask));
+    }
+    if let Some(frag) = frag_opt {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
+fn redact_url_userinfo<'a>(base: &'a str, mask: &str) -> Cow<'a, str> {
+    let Some(scheme_pos) = base.find("://") else {
+        return Cow::Borrowed(base);
+    };
+    let auth_start = scheme_pos + 3;
+    let auth_end = base[auth_start..]
+        .find('/')
+        .map(|offset| auth_start + offset)
+        .unwrap_or(base.len());
+    let authority = &base[auth_start..auth_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return Cow::Borrowed(base);
+    };
+
+    let userinfo = &authority[..at_pos];
+    let host_part = &authority[at_pos + 1..];
+    let mut out = String::with_capacity(base.len() + mask.len());
+    out.push_str(&base[..auth_start]);
+    if let Some((user, _pass)) = userinfo.split_once(':') {
+        out.push_str(user);
+        out.push(':');
+        out.push_str(mask);
+    } else {
+        out.push_str(mask);
+    }
+    out.push('@');
+    out.push_str(host_part);
+    out.push_str(&base[auth_end..]);
+    Cow::Owned(out)
+}
+
 fn looks_like_form_urlencoded(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
@@ -202,5 +277,39 @@ mod tests {
         let form = b"user=bob&user_pwd=hunter2&remember=1";
         let form_out = process_raw_payload(form, 0, &keys, "******").to_compact_string();
         assert_eq!(form_out, "user=bob&user_pwd=******&remember=1");
+    }
+
+    #[test]
+    fn redacts_urls_userinfo_and_query_strings() {
+        let keys = vec![
+            "api_key".to_string(),
+            "token".to_string(),
+            "password".to_string(),
+        ];
+
+        assert_eq!(
+            redact_url_str(
+                "https://admin:hunter2@api.example.com:8443/v1/pay?api_key=sk_123&order=42&access_token=abc#done",
+                &keys,
+                "******"
+            ),
+            "https://admin:******@api.example.com:8443/v1/pay?api_key=******&order=42&access_token=******#done"
+        );
+        assert_eq!(
+            redact_url_str("https://ghp_secret@github.com/org/repo", &keys, "***"),
+            "https://***@github.com/org/repo"
+        );
+        assert_eq!(
+            redact_url_str("/orders?verbose&token=xyz&page=2", &keys, "******"),
+            "/orders?verbose&token=******&page=2"
+        );
+        assert_eq!(
+            redact_url_str("api_key=sk_999&limit=10", &keys, "******"),
+            "api_key=******&limit=10"
+        );
+        assert_eq!(
+            redact_url_str("https://api.example.com/health", &keys, "******"),
+            "https://api.example.com/health"
+        );
     }
 }

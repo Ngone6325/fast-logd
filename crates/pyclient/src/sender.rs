@@ -13,7 +13,9 @@ use fast_logd_protocol::{
     DEFAULT_SINK_ID, FRAME_SYNC_ACK, FRAME_SYNC_REQ,
 };
 
-use crate::redact::{key_matches_redact, process_raw_payload, redact_raw_pairs, ProcessedPayload};
+use crate::redact::{
+    key_matches_redact, process_raw_payload, redact_raw_pairs, redact_url_str, ProcessedPayload,
+};
 use crate::router::{FilterIndex, FormatStyle, SinkRule, SinkTarget};
 use crate::template::{CompiledTemplate, RenderContext};
 
@@ -66,8 +68,9 @@ pub struct RecordLog {
     pub exc_text: Option<String>,
 }
 
-/// Generic off-GIL structured event supporting raw key-value pairs (e.g. headers/metadata)
-/// and raw byte payloads (e.g. JSON/form bodies) redacted & formatted on the Rust background thread.
+/// Generic off-GIL structured event supporting one or more raw key-value pair groups
+/// (e.g. request/response headers, gRPC metadata), one or more raw byte payloads
+/// (e.g. request/response JSON/form bodies), and URL/query field redaction completely off the GIL.
 #[derive(Debug, Clone)]
 pub struct EventLog {
     pub ts_millis: i64,
@@ -79,11 +82,9 @@ pub struct EventLog {
     pub message: String,
     pub fields: Vec<(String, FieldValue)>,
     pub include_fields_in_text: bool,
-    pub raw_pairs_key: String,
-    pub raw_pairs: Option<Vec<(Vec<u8>, Vec<u8>)>>,
-    pub raw_payload_key: String,
-    pub raw_payload: Option<Vec<u8>>,
-    pub max_payload_bytes: usize,
+    pub raw_pairs_groups: Vec<(String, Vec<(Vec<u8>, Vec<u8>)>)>,
+    pub raw_payload_groups: Vec<(String, Vec<u8>, usize)>,
+    pub redact_url_fields: Vec<String>,
     pub redact_keys: Vec<String>,
     pub redact_mask: String,
     pub exc_text: Option<String>,
@@ -786,11 +787,11 @@ impl SenderWorker {
         let sink_count = self.sinks.len();
 
         let lookup = |key: &str| -> Option<String> {
-            if key == entry.raw_pairs_key {
-                return prepared.pairs_json.clone();
+            if let Some((_, _, pj)) = prepared.pairs_groups.iter().find(|(k, _, _)| k == key) {
+                return Some(pj.clone());
             }
-            if key == entry.raw_payload_key {
-                return prepared.payload_compact.clone();
+            if let Some((_, _, pc)) = prepared.payload_groups.iter().find(|(k, _, _)| k == key) {
+                return Some(pc.clone());
             }
             prepared
                 .fields
@@ -1283,10 +1284,8 @@ pub fn format_record_json(entry: &RecordLog, buf: &mut Vec<u8>) {
 
 struct PreparedEvent {
     fields: Vec<(String, FieldValue)>,
-    pairs: Option<Vec<(String, String)>>,
-    pairs_json: Option<String>,
-    payload: Option<ProcessedPayload>,
-    payload_compact: Option<String>,
+    pairs_groups: Vec<(String, Vec<(String, String)>, String)>,
+    payload_groups: Vec<(String, ProcessedPayload, String)>,
 }
 
 impl PreparedEvent {
@@ -1297,45 +1296,58 @@ impl PreparedEvent {
             .map(|(k, v)| {
                 if key_matches_redact(k, &entry.redact_keys) {
                     (k.clone(), FieldValue::Str(entry.redact_mask.clone()))
+                } else if !entry.redact_keys.is_empty()
+                    && entry.redact_url_fields.iter().any(|uf| uf == k)
+                {
+                    if let FieldValue::Str(s) = v {
+                        (
+                            k.clone(),
+                            FieldValue::Str(redact_url_str(
+                                s,
+                                &entry.redact_keys,
+                                &entry.redact_mask,
+                            )),
+                        )
+                    } else {
+                        (k.clone(), v.clone())
+                    }
                 } else {
                     (k.clone(), v.clone())
                 }
             })
             .collect();
 
-        let pairs = entry
-            .raw_pairs
-            .as_deref()
-            .filter(|p| !p.is_empty())
-            .map(|p| redact_raw_pairs(p, &entry.redact_keys, &entry.redact_mask));
+        let mut pairs_groups = Vec::with_capacity(entry.raw_pairs_groups.len());
+        for (key, raw_pairs) in &entry.raw_pairs_groups {
+            if key.is_empty() || raw_pairs.is_empty() {
+                continue;
+            }
+            let masked = redact_raw_pairs(raw_pairs, &entry.redact_keys, &entry.redact_mask);
+            let mut out = Vec::with_capacity(masked.len() * 32);
+            write_pairs_json_object(&masked, &mut out);
+            let compact = String::from_utf8(out).unwrap_or_default();
+            pairs_groups.push((key.clone(), masked, compact));
+        }
 
-        let pairs_json = pairs.as_ref().map(|items| {
-            let mut out = Vec::with_capacity(items.len() * 32);
-            write_pairs_json_object(items, &mut out);
-            String::from_utf8(out).unwrap_or_default()
-        });
-
-        let payload = entry
-            .raw_payload
-            .as_deref()
-            .filter(|b| !b.is_empty())
-            .map(|b| {
-                process_raw_payload(
-                    b,
-                    entry.max_payload_bytes,
-                    &entry.redact_keys,
-                    &entry.redact_mask,
-                )
-            });
-
-        let payload_compact = payload.as_ref().map(ProcessedPayload::to_compact_string);
+        let mut payload_groups = Vec::with_capacity(entry.raw_payload_groups.len());
+        for (key, raw_bytes, max_bytes) in &entry.raw_payload_groups {
+            if key.is_empty() || raw_bytes.is_empty() {
+                continue;
+            }
+            let processed = process_raw_payload(
+                raw_bytes,
+                *max_bytes,
+                &entry.redact_keys,
+                &entry.redact_mask,
+            );
+            let compact = processed.to_compact_string();
+            payload_groups.push((key.clone(), processed, compact));
+        }
 
         Self {
             fields,
-            pairs,
-            pairs_json,
-            payload,
-            payload_compact,
+            pairs_groups,
+            payload_groups,
         }
     }
 }
@@ -1367,21 +1379,17 @@ fn build_event_display_message(entry: &EventLog, prepared: &PreparedEvent) -> St
             out.push_str(&v.to_display_string());
         }
     }
-    if let Some(pj) = &prepared.pairs_json {
-        if !entry.raw_pairs_key.is_empty() {
-            out.push(' ');
-            out.push_str(&entry.raw_pairs_key);
-            out.push('=');
-            out.push_str(pj);
-        }
+    for (key, _, pj) in &prepared.pairs_groups {
+        out.push(' ');
+        out.push_str(key);
+        out.push('=');
+        out.push_str(pj);
     }
-    if let Some(pc) = &prepared.payload_compact {
-        if !entry.raw_payload_key.is_empty() {
-            out.push(' ');
-            out.push_str(&entry.raw_payload_key);
-            out.push('=');
-            out.push_str(pc);
-        }
+    for (key, _, pc) in &prepared.payload_groups {
+        out.push(' ');
+        out.push_str(key);
+        out.push('=');
+        out.push_str(pc);
     }
     out
 }
@@ -1472,27 +1480,23 @@ fn format_event_json(entry: &EventLog, prepared: &PreparedEvent, buf: &mut Vec<u
         }
     }
 
-    if let Some(items) = &prepared.pairs {
-        if !entry.raw_pairs_key.is_empty() {
-            buf.push(b',');
-            let _ = serde_json::to_writer(&mut *buf, &entry.raw_pairs_key);
-            buf.push(b':');
-            write_pairs_json_object(items, buf);
-        }
+    for (key, items, _) in &prepared.pairs_groups {
+        buf.push(b',');
+        let _ = serde_json::to_writer(&mut *buf, key);
+        buf.push(b':');
+        write_pairs_json_object(items, buf);
     }
 
-    if let Some(payload) = &prepared.payload {
-        if !entry.raw_payload_key.is_empty() {
-            buf.push(b',');
-            let _ = serde_json::to_writer(&mut *buf, &entry.raw_payload_key);
-            buf.push(b':');
-            match payload {
-                ProcessedPayload::Json(v) => {
-                    let _ = serde_json::to_writer(&mut *buf, v);
-                }
-                ProcessedPayload::Text(s) => {
-                    let _ = serde_json::to_writer(&mut *buf, s);
-                }
+    for (key, payload, _) in &prepared.payload_groups {
+        buf.push(b',');
+        let _ = serde_json::to_writer(&mut *buf, key);
+        buf.push(b':');
+        match payload {
+            ProcessedPayload::Json(v) => {
+                let _ = serde_json::to_writer(&mut *buf, v);
+            }
+            ProcessedPayload::Text(s) => {
+                let _ = serde_json::to_writer(&mut *buf, s);
             }
         }
     }
@@ -1604,20 +1608,46 @@ mod tests {
                     "api_key".to_string(),
                     FieldValue::Str("secret-k".to_string()),
                 ),
+                (
+                    "url".to_string(),
+                    FieldValue::Str(
+                        "https://api.example.com/pay?api_key=sk_123&order=7".to_string(),
+                    ),
+                ),
             ],
             include_fields_in_text: false,
-            raw_pairs_key: "headers".to_string(),
-            raw_pairs: Some(vec![
-                (b"authorization".to_vec(), b"Bearer xyz".to_vec()),
-                (b"user-agent".to_vec(), b"pytest".to_vec()),
-            ]),
-            raw_payload_key: "body".to_string(),
-            raw_payload: Some(br#"{"user":"alice","password":"p@ss"}"#.to_vec()),
-            max_payload_bytes: 0,
+            raw_pairs_groups: vec![
+                (
+                    "headers".to_string(),
+                    vec![
+                        (b"authorization".to_vec(), b"Bearer xyz".to_vec()),
+                        (b"user-agent".to_vec(), b"pytest".to_vec()),
+                    ],
+                ),
+                (
+                    "response_headers".to_string(),
+                    vec![(b"set-cookie".to_vec(), b"sid=secret".to_vec())],
+                ),
+            ],
+            raw_payload_groups: vec![
+                (
+                    "body".to_string(),
+                    br#"{"user":"alice","password":"p@ss"}"#.to_vec(),
+                    0,
+                ),
+                (
+                    "response_body".to_string(),
+                    br#"{"ok":true,"access_token":"tok-999"}"#.to_vec(),
+                    0,
+                ),
+            ],
+            redact_url_fields: vec!["url".to_string()],
             redact_keys: vec![
                 "authorization".to_string(),
                 "password".to_string(),
                 "api_key".to_string(),
+                "cookie".to_string(),
+                "token".to_string(),
             ],
             redact_mask: "******".to_string(),
             exc_text: None,
@@ -1629,10 +1659,17 @@ mod tests {
         let jv: serde_json::Value = serde_json::from_slice(&jbuf).unwrap();
         assert_eq!(jv["status"], 200);
         assert_eq!(jv["api_key"], "******");
+        assert_eq!(
+            jv["url"],
+            "https://api.example.com/pay?api_key=******&order=7"
+        );
         assert_eq!(jv["headers"]["authorization"], "******");
         assert_eq!(jv["headers"]["user-agent"], "pytest");
+        assert_eq!(jv["response_headers"]["set-cookie"], "******");
         assert_eq!(jv["body"]["user"], "alice");
         assert_eq!(jv["body"]["password"], "******");
+        assert_eq!(jv["response_body"]["ok"], true);
+        assert_eq!(jv["response_body"]["access_token"], "******");
 
         let mut tbuf = Vec::new();
         format_event_text(&ev, &prep, false, &mut tbuf);
@@ -1640,10 +1677,17 @@ mod tests {
         assert!(ts.contains("POST /login 200 1.50ms"));
         assert!(!ts.contains("Bearer xyz"));
         assert!(!ts.contains("p@ss"));
+        assert!(!ts.contains("tok-999"));
+        assert!(!ts.contains("sid=secret"));
         assert!(ts.contains("headers={\"authorization\":\"******\",\"user-agent\":\"pytest\"}"));
+        assert!(ts.contains("response_headers={\"set-cookie\":\"******\"}"));
         assert!(
             ts.contains("body={\"password\":\"******\",\"user\":\"alice\"}")
                 || ts.contains("body={\"user\":\"alice\",\"password\":\"******\"}")
+        );
+        assert!(
+            ts.contains("response_body={\"access_token\":\"******\",\"ok\":true}")
+                || ts.contains("response_body={\"ok\":true,\"access_token\":\"******\"}")
         );
     }
 }

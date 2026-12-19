@@ -5,7 +5,7 @@ from __future__ import annotations
 import atexit
 from typing import Any, Callable
 
-from ._fast_logd import LogClient, next_trace_id, redact_json
+from ._fast_logd import LogClient, next_trace_id, redact_json, redact_url
 from .config import (
     TRACE_ID,
     FastLogger,
@@ -28,7 +28,7 @@ from .config import (
     trace_context,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "__version__",
@@ -49,6 +49,7 @@ __all__ = [
     "stats",
     "next_trace_id",
     "redact_json",
+    "redact_url",
     "get_trace_id",
     "set_trace_id",
     "trace_context",

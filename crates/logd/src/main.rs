@@ -117,7 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server_task = tokio::spawn(run_server(listener, Arc::clone(&manager), shutdown_rx));
 
-    tokio::signal::ctrl_c().await?;
+    wait_for_shutdown_signal().await?;
     eprintln!("[fast-logd] shutting down gracefully...");
     let _ = shutdown_tx.send(true);
 
@@ -135,4 +135,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.write_errors,
     );
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }

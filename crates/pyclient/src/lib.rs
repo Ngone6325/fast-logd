@@ -14,7 +14,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
 
 use crate::frame::{caller_lineno, format_logging_message, read_contextvar_str};
-use crate::redact::redact_json_bytes;
+use crate::redact::{redact_json_bytes, redact_url_str};
 use crate::router::{parse_level_name, FormatStyle, SinkTarget};
 use crate::sender::{
     now_millis, AsyncBatchSender, EventLog, FieldValue, RecordLog, SenderConfig, StructuredLog,
@@ -62,6 +62,21 @@ fn redact_json(
         .collect();
     let mask_owned = mask.to_string();
     Ok(py.detach(|| redact_json_bytes(&raw, &keys_lower, &mask_owned)))
+}
+
+/// Redact URL userinfo passwords and sensitive query parameters (`?api_key=...&token=...`) in Rust,
+/// releasing the GIL during processing.
+#[pyfunction]
+#[pyo3(signature = (url, keys, mask = "******"))]
+fn redact_url(py: Python<'_>, url: &str, keys: Vec<String>, mask: &str) -> String {
+    let url_owned = url.to_string();
+    let keys_lower: Vec<String> = keys
+        .into_iter()
+        .map(|k| k.to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mask_owned = mask.to_string();
+    py.detach(|| redact_url_str(&url_owned, &keys_lower, &mask_owned))
 }
 
 /// High-performance, GIL-free multi-sink async batch logging client for `fast-logd`.
@@ -332,9 +347,9 @@ impl LogClient {
         self.inner.try_enqueue_record(entry)
     }
 
-    /// Generic off-GIL structured event entry point supporting raw key-value pairs
-    /// (e.g. ASGI headers, gRPC metadata) and raw byte payloads (e.g. JSON/form bodies)
-    /// redacted and formatted completely off the Python event loop / GIL.
+    /// Generic off-GIL structured event entry point supporting one or more raw key-value pair groups
+    /// (e.g. request/response headers, gRPC metadata), one or more raw byte payloads
+    /// (e.g. request/response JSON/form bodies), and URL/query field redaction completely off the GIL.
     #[pyo3(signature = (
         levelno,
         levelname,
@@ -349,6 +364,10 @@ impl LogClient {
         raw_payload = None,
         raw_payload_key = "body",
         max_payload_bytes = 0,
+        extra_pairs = None,
+        extra_payloads = None,
+        max_payload_bytes_map = None,
+        redact_url_fields = None,
         redact_keys = None,
         redact_mask = "******",
         exc_text = None
@@ -369,6 +388,10 @@ impl LogClient {
         raw_payload: Option<&Bound<'_, PyAny>>,
         raw_payload_key: &str,
         max_payload_bytes: usize,
+        extra_pairs: Option<&Bound<'_, PyDict>>,
+        extra_payloads: Option<&Bound<'_, PyDict>>,
+        max_payload_bytes_map: Option<&Bound<'_, PyDict>>,
+        redact_url_fields: Option<Vec<String>>,
         redact_keys: Option<Vec<String>>,
         redact_mask: &str,
         exc_text: Option<&str>,
@@ -395,14 +418,78 @@ impl LogClient {
             }
         }
 
-        let extracted_pairs = match raw_pairs {
-            Some(obj) => Some(extract_raw_pairs(obj)?),
-            None => None,
-        };
-        let extracted_payload = match raw_payload {
-            Some(obj) => Some(extract_bytes(obj)?),
-            None => None,
-        };
+        let mut raw_pairs_groups = Vec::new();
+        if let Some(obj) = raw_pairs {
+            if !raw_pairs_key.is_empty() {
+                let extracted = extract_raw_pairs(obj)?;
+                if !extracted.is_empty() {
+                    raw_pairs_groups.push((raw_pairs_key.to_string(), extracted));
+                }
+            }
+        }
+        if let Some(dict) = extra_pairs {
+            for (k, v) in dict.iter() {
+                if v.is_none() {
+                    continue;
+                }
+                let key = k.extract::<String>()?;
+                if key.is_empty() {
+                    continue;
+                }
+                let extracted = extract_raw_pairs(&v)?;
+                if !extracted.is_empty() {
+                    raw_pairs_groups.push((key, extracted));
+                }
+            }
+        }
+
+        let mut max_bytes_overrides: Vec<(String, usize)> = Vec::new();
+        if let Some(dict) = max_payload_bytes_map {
+            for (k, v) in dict.iter() {
+                if v.is_none() {
+                    continue;
+                }
+                let key = k.extract::<String>()?;
+                let limit = v.extract::<usize>()?;
+                max_bytes_overrides.push((key, limit));
+            }
+        }
+
+        let mut raw_payload_groups = Vec::new();
+        if let Some(obj) = raw_payload {
+            if !raw_payload_key.is_empty() {
+                let extracted = extract_bytes(obj)?;
+                if !extracted.is_empty() {
+                    let cap = max_bytes_overrides
+                        .iter()
+                        .find(|(k, _)| k == raw_payload_key)
+                        .map(|(_, limit)| *limit)
+                        .unwrap_or(max_payload_bytes);
+                    raw_payload_groups.push((raw_payload_key.to_string(), extracted, cap));
+                }
+            }
+        }
+        if let Some(dict) = extra_payloads {
+            for (k, v) in dict.iter() {
+                if v.is_none() {
+                    continue;
+                }
+                let key = k.extract::<String>()?;
+                if key.is_empty() {
+                    continue;
+                }
+                let extracted = extract_bytes(&v)?;
+                if !extracted.is_empty() {
+                    let cap = max_bytes_overrides
+                        .iter()
+                        .find(|(ok, _)| ok == &key)
+                        .map(|(_, limit)| *limit)
+                        .unwrap_or(max_payload_bytes);
+                    raw_payload_groups.push((key, extracted, cap));
+                }
+            }
+        }
+
         let normalized_keys = redact_keys
             .unwrap_or_default()
             .into_iter()
@@ -420,11 +507,9 @@ impl LogClient {
             message: message.to_string(),
             fields: field_vec,
             include_fields_in_text,
-            raw_pairs_key: raw_pairs_key.to_string(),
-            raw_pairs: extracted_pairs,
-            raw_payload_key: raw_payload_key.to_string(),
-            raw_payload: extracted_payload,
-            max_payload_bytes,
+            raw_pairs_groups,
+            raw_payload_groups,
+            redact_url_fields: redact_url_fields.unwrap_or_default(),
             redact_keys: normalized_keys,
             redact_mask: redact_mask.to_string(),
             exc_text: exc_text.map(str::to_string),
@@ -673,5 +758,6 @@ fn _fast_logd(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LogClient>()?;
     m.add_function(wrap_pyfunction!(next_trace_id, m)?)?;
     m.add_function(wrap_pyfunction!(redact_json, m)?)?;
+    m.add_function(wrap_pyfunction!(redact_url, m)?)?;
     Ok(())
 }

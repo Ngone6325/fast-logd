@@ -716,3 +716,73 @@ def test_emit_event_off_gil_redaction_text_and_jsonl(daemon: DaemonHandle) -> No
     assert row["body"]["user"] == "alice"
     assert row["body"]["password"] == "******"
     assert row["body"]["nested"]["client_secret"] == "******"
+
+
+def test_emit_event_multi_payload_pairs_and_url_redaction(daemon: DaemonHandle) -> None:
+    text_log = daemon.log_dir / "multi_event.log"
+    json_log = daemon.log_dir / "multi_event.jsonl"
+
+    client = fast_logd.configure(addr=daemon.addr, console=False)
+    fast_logd.add_file(text_log, level="INFO")
+    fast_logd.add_file(json_log, level="INFO", serialize=True)
+
+    assert (
+        fast_logd.redact_url(
+            "https://svc:topsecret@api.example.com/pay?api_key=sk_123&order=9&token=abc",
+            ["api_key", "token"],
+        )
+        == "https://svc:******@api.example.com/pay?api_key=******&order=9&token=******"
+    )
+
+    with fast_logd.trace_context("ev-multi-1"):
+        ok = client.emit_event(
+            20,
+            "INFO",
+            "http.client",
+            "httpx POST https://api.example.com/pay 200 12.50ms",
+            fields={
+                "direction": "outbound",
+                "url": "https://user:pw@api.example.com/pay?api_key=sk_live&limit=5",
+                "status": 200,
+            },
+            include_fields_in_text=False,
+            extra_pairs={
+                "request_headers": [(b"authorization", b"Bearer req-tok"), (b"accept", b"application/json")],
+                "response_headers": [(b"set-cookie", b"sid=resp-secret"), (b"x-server", b"nginx")],
+            },
+            extra_payloads={
+                "request_body": b'{"card":"4111","password":"req-secret"}',
+                "response_body": b'{"ok":true,"refresh_token":"resp-refresh-tok","note":"' + b"x" * 100 + b'"}',
+            },
+            max_payload_bytes=0,
+            max_payload_bytes_map={"response_body": 64},
+            redact_url_fields=["url"],
+            redact_keys=["authorization", "cookie", "password", "token", "api_key"],
+            redact_mask="******",
+        )
+        assert ok
+
+    assert client.flush(3000)
+
+    text = text_log.read_text(encoding="utf-8")
+    assert "req-tok" not in text
+    assert "resp-secret" not in text
+    assert "req-secret" not in text
+    assert "resp-refresh-tok" not in text
+    assert "request_headers=" in text
+    assert "response_headers=" in text
+    assert "request_body=" in text
+    assert "response_body=" in text
+    assert "...(truncated)" in text
+
+    rows = [json.loads(line) for line in json_log.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["url"] == "https://user:******@api.example.com/pay?api_key=******&limit=5"
+    assert row["request_headers"]["authorization"] == "******"
+    assert row["request_headers"]["accept"] == "application/json"
+    assert row["response_headers"]["set-cookie"] == "******"
+    assert row["response_headers"]["x-server"] == "nginx"
+    assert row["request_body"]["password"] == "******"
+    assert "resp-refresh-tok" not in str(row["response_body"])
+    assert str(row["response_body"]).endswith("...(truncated)")
