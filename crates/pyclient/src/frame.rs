@@ -1,3 +1,4 @@
+#[cfg(not(PyPy))]
 use std::ptr;
 
 use pyo3::ffi;
@@ -9,6 +10,7 @@ use pyo3::types::{PyDict, PyString, PyTuple};
 ///
 /// - `skip_frames == 0`: line number of the immediate Python frame invoking the Rust function.
 /// - `skip_frames == 1`: caller of a 1-level Python wrapper (e.g. `FastLogger.info`).
+#[cfg(not(PyPy))]
 #[inline]
 pub fn caller_lineno(_py: Python<'_>, skip_frames: usize) -> u32 {
     // SAFETY: Holding `Python<'_>` guarantees the GIL is held and CPython frame APIs are safe.
@@ -39,8 +41,21 @@ pub fn caller_lineno(_py: Python<'_>, skip_frames: usize) -> u32 {
     }
 }
 
+/// PyPy fallback using `sys._getframe(skip_frames).f_lineno`.
+#[cfg(PyPy)]
+#[inline]
+pub fn caller_lineno(py: Python<'_>, skip_frames: usize) -> u32 {
+    py.import("sys")
+        .and_then(|sys| sys.getattr("_getframe"))
+        .and_then(|getframe| getframe.call1((skip_frames,)))
+        .and_then(|frame| frame.getattr("f_lineno"))
+        .and_then(|lineno| lineno.extract::<u32>())
+        .unwrap_or(0)
+}
+
 /// Read a string value from a Python `contextvars.ContextVar` directly via CPython C-API
 /// (`PyContextVar_Get`), avoiding Python method dispatch when fetching trace IDs.
+#[cfg(not(PyPy))]
 #[inline]
 pub fn read_contextvar_str(py: Python<'_>, ctx_var: Option<&Py<PyAny>>) -> String {
     let Some(var) = ctx_var else {
@@ -69,6 +84,21 @@ pub fn read_contextvar_str(py: Python<'_>, ctx_var: Option<&Py<PyAny>>) -> Strin
             .and_then(|s| s.to_str().ok().map(str::to_string))
             .unwrap_or_default()
     }
+}
+
+/// PyPy fallback calling `ContextVar.get("")`.
+#[cfg(PyPy)]
+#[inline]
+pub fn read_contextvar_str(py: Python<'_>, ctx_var: Option<&Py<PyAny>>) -> String {
+    let Some(var) = ctx_var else {
+        return String::new();
+    };
+    var.bind(py)
+        .call_method1("get", ("",))
+        .ok()
+        .and_then(|val| val.str().ok())
+        .and_then(|s| s.to_str().ok().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Format a stdlib `logging` message + `%`-style args cleanly inside CPython C-API,

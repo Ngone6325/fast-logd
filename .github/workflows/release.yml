@@ -116,6 +116,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure wheel_data directory exists for maturin sdist
+        run: mkdir -p wheel_data
       - name: Build source distribution
         uses: PyO3/maturin-action@v1
         with:

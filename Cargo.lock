@@ -256,6 +256,7 @@ dependencies = [
  "crossbeam-channel",
  "fast-logd-protocol",
  "pyo3",
+ "pyo3-build-config",
  "serde_json",
 ]
 
