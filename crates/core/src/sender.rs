@@ -240,6 +240,16 @@ impl AsyncBatchSender {
     }
 
     #[inline]
+    pub fn has_structured_sink(&self) -> bool {
+        self.filter_index.has_structured_sink()
+    }
+
+    #[inline]
+    pub fn needs_event_fields(&self) -> bool {
+        self.filter_index.needs_event_fields()
+    }
+
+    #[inline]
     pub fn try_enqueue_raw(&self, sink_id: u16, line: String) -> bool {
         let _ = self.current_pid();
         self.try_send(ClientMsg::RawLine { sink_id, line }, 20)

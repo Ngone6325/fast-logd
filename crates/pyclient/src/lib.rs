@@ -404,6 +404,19 @@ impl LogClient {
         self.inner.is_enabled(levelno, logger_name)
     }
 
+    /// `True` when no sinks are registered yet (JSON fallback) or any sink uses `serialize=True`.
+    #[getter]
+    fn has_structured_sink(&self) -> bool {
+        self.inner.has_structured_sink()
+    }
+
+    /// `True` when any sink can read `EventLog.fields` (JSON fallback, `serialize=True`, or a
+    /// custom text template containing `{extra[...]}`).
+    #[getter]
+    fn needs_event_fields(&self) -> bool {
+        self.inner.needs_event_fields()
+    }
+
     #[pyo3(signature = (message, sink_id = DEFAULT_SINK_ID))]
     fn send_raw(&self, message: &str, sink_id: u16) -> bool {
         self.inner.try_enqueue_raw(sink_id, message.to_string())
@@ -558,15 +571,22 @@ impl LogClient {
             None => self.read_trace_id(py),
         };
 
-        let mut field_vec = match fields {
-            Some(dict) => Vec::with_capacity(dict.len()),
-            None => Vec::new(),
+        let extract_fields = include_fields_in_text || self.inner.needs_event_fields();
+        let mut field_vec = if extract_fields {
+            match fields {
+                Some(dict) => Vec::with_capacity(dict.len()),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
         };
-        if let Some(dict) = fields {
-            for (k, v) in dict.iter() {
-                let key = extract_py_str(&k)?;
-                let val = extract_field_value(&v)?;
-                field_vec.push((key, val));
+        if extract_fields {
+            if let Some(dict) = fields {
+                for (k, v) in dict.iter() {
+                    let key = extract_py_str(&k)?;
+                    let val = extract_field_value(&v)?;
+                    field_vec.push((key, val));
+                }
             }
         }
 
@@ -642,7 +662,11 @@ impl LogClient {
             }
         }
 
-        let (resolved_keys, resolved_mask) = if let Some(red) = redactor {
+        let needs_redact =
+            extract_fields || !raw_pairs_groups.is_empty() || !raw_payload_groups.is_empty();
+        let (resolved_keys, resolved_mask) = if !needs_redact {
+            (empty_redact_keys(), intern_mask("******"))
+        } else if let Some(red) = redactor {
             (
                 Arc::clone(&red.keys),
                 redact_mask
@@ -678,7 +702,11 @@ impl LogClient {
             include_fields_in_text,
             raw_pairs_groups,
             raw_payload_groups,
-            redact_url_fields: redact_url_fields.unwrap_or_default(),
+            redact_url_fields: if extract_fields {
+                redact_url_fields.unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             redact_keys: resolved_keys,
             redact_mask: resolved_mask,
             exc_text: exc_text.map(str::to_string),

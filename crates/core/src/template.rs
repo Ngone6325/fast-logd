@@ -174,6 +174,14 @@ impl CompiledTemplate {
         Self { tokens, colorize }
     }
 
+    /// Return `true` if this template references any `{extra[...]}` field.
+    #[inline]
+    pub fn uses_extra(&self) -> bool {
+        self.tokens
+            .iter()
+            .any(|t| matches!(t, TemplateToken::Extra(_, _)))
+    }
+
     /// Render a single log event directly into `buf` (always newline-terminated).
     pub fn render_into(&self, ctx: &RenderContext<'_>, buf: &mut Vec<u8>) {
         let mut dt_cache: Option<DateTime<Local>> = None;

@@ -1311,3 +1311,67 @@ def test_dict_config_does_not_close_shared_log_client(daemon: DaemonHandle) -> N
 
     msgs = [json.loads(line)["msg"] for line in json_log.read_text(encoding="utf-8").splitlines()]
     assert msgs == ["before-dictconfig", "after-dictconfig"]
+
+
+def test_has_structured_sink_and_emit_event_fields_short_circuit(daemon: DaemonHandle) -> None:
+    """`has_structured_sink` / `needs_event_fields` flip dynamically on new sinks."""
+    text_log = daemon.log_dir / "plain.log"
+    extra_tpl_log = daemon.log_dir / "extra_tpl.log"
+    json_log = daemon.log_dir / "struct.jsonl"
+
+    client = fast_logd.configure(addr=daemon.addr, console=False)
+    # Zero sinks registered yet -> JSON fallback -> both True.
+    assert client.has_structured_sink is True
+    assert client.needs_event_fields is True
+
+    # Adding a plain text sink drops both to False.
+    fast_logd.add_file(text_log, level="INFO")
+    assert client.has_structured_sink is False
+    assert client.needs_event_fields is False
+    assert client.emit_event(
+        20,
+        "INFO",
+        "http.client",
+        "text-only-event",
+        fields={"method": "GET", "status": 200},
+        include_fields_in_text=False,
+    )
+
+    # Custom text template referencing `{extra[method]}` flips `needs_event_fields` only.
+    fast_logd.add_file(
+        extra_tpl_log,
+        level="INFO",
+        format="{level} {extra[method]} - {message}",
+    )
+    assert client.has_structured_sink is False
+    assert client.needs_event_fields is True
+    assert client.emit_event(
+        20,
+        "INFO",
+        "http.client",
+        "tpl-event",
+        fields={"method": "POST", "status": 201},
+        include_fields_in_text=False,
+    )
+
+    # Adding a JSONL sink flips `has_structured_sink` to True dynamically.
+    fast_logd.add_file(json_log, level="INFO", serialize=True)
+    assert client.has_structured_sink is True
+    assert client.needs_event_fields is True
+    assert client.emit_event(
+        20,
+        "INFO",
+        "http.client",
+        "json-event",
+        fields={"method": "DELETE", "status": 204},
+        include_fields_in_text=False,
+    )
+
+    assert client.flush(3000)
+    assert "text-only-event" in text_log.read_text(encoding="utf-8")
+    assert "method=" not in text_log.read_text(encoding="utf-8")
+    assert "INFO POST - tpl-event" in extra_tpl_log.read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in json_log.read_text(encoding="utf-8").splitlines()]
+    json_ev = next(r for r in rows if r["msg"] == "json-event")
+    assert json_ev["method"] == "DELETE"
+    assert json_ev["status"] == 204

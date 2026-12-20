@@ -95,6 +95,8 @@ pub struct FilterIndex {
     min_level: AtomicU8,
     has_custom_sinks: AtomicBool,
     has_filters: AtomicBool,
+    has_json_sink: AtomicBool,
+    needs_event_fields: AtomicBool,
     rules: RwLock<Vec<SinkRule>>,
 }
 
@@ -104,6 +106,8 @@ impl Default for FilterIndex {
             min_level: AtomicU8::new(0),
             has_custom_sinks: AtomicBool::new(false),
             has_filters: AtomicBool::new(false),
+            has_json_sink: AtomicBool::new(false),
+            needs_event_fields: AtomicBool::new(false),
             rules: RwLock::new(Vec::new()),
         }
     }
@@ -115,11 +119,35 @@ impl FilterIndex {
             if !rule.excluded_exact.is_empty() {
                 self.has_filters.store(true, Ordering::Relaxed);
             }
+            if rule.format == FormatStyle::Json {
+                self.has_json_sink.store(true, Ordering::Release);
+                self.needs_event_fields.store(true, Ordering::Release);
+            } else if rule
+                .template
+                .as_ref()
+                .is_some_and(CompiledTemplate::uses_extra)
+            {
+                self.needs_event_fields.store(true, Ordering::Release);
+            }
             guard.push(rule);
             let min = guard.iter().map(|r| r.min_level).min().unwrap_or(0);
             self.min_level.store(min, Ordering::Relaxed);
             self.has_custom_sinks.store(true, Ordering::Release);
         }
+    }
+
+    /// Return `true` if no sinks are registered yet (default falls back to JSON) or any sink is JSONL.
+    #[inline]
+    pub fn has_structured_sink(&self) -> bool {
+        !self.has_custom_sinks.load(Ordering::Acquire) || self.has_json_sink.load(Ordering::Acquire)
+    }
+
+    /// Return `true` if any sink may inspect `EventLog.fields` (default JSON fallback, JSONL sink,
+    /// or custom text template referencing `{extra[...]}`).
+    #[inline]
+    pub fn needs_event_fields(&self) -> bool {
+        !self.has_custom_sinks.load(Ordering::Acquire)
+            || self.needs_event_fields.load(Ordering::Acquire)
     }
 
     /// Clone all registered rules (used to replay sink setup after a Linux `fork()`).
@@ -238,5 +266,68 @@ mod tests {
         // Accepted by ERROR sink -> passes!
         assert!(index.accepts_any(40, "sqlalchemy.engine.Engine"));
         assert_eq!(index.snapshot_rules().len(), 2);
+    }
+
+    #[test]
+    fn filter_index_tracks_structured_sink_and_extra_template_fields() {
+        let index = FilterIndex::default();
+        // Zero sinks falls back to JSON formatting, so both flags must be true.
+        assert!(index.has_structured_sink());
+        assert!(index.needs_event_fields());
+
+        // Plain text sink needs neither JSON nor extra fields.
+        index.add_rule(SinkRule::new(
+            1,
+            SinkTarget::Stdout,
+            20,
+            vec![],
+            FormatStyle::Text,
+            false,
+            None,
+        ));
+        assert!(!index.has_structured_sink());
+        assert!(!index.needs_event_fields());
+
+        // Custom text template without `{extra[...]}` still needs neither.
+        index.add_rule(SinkRule::new(
+            2,
+            SinkTarget::Stdout,
+            20,
+            vec![],
+            FormatStyle::Text,
+            false,
+            Some(CompiledTemplate::compile("{level} - {message}", false)),
+        ));
+        assert!(!index.has_structured_sink());
+        assert!(!index.needs_event_fields());
+
+        // Custom text template referencing `{extra[...]}` flips `needs_event_fields` only.
+        index.add_rule(SinkRule::new(
+            3,
+            SinkTarget::Stdout,
+            20,
+            vec![],
+            FormatStyle::Text,
+            false,
+            Some(CompiledTemplate::compile(
+                "{level} {extra[method]} - {message}",
+                false,
+            )),
+        ));
+        assert!(!index.has_structured_sink());
+        assert!(index.needs_event_fields());
+
+        // Adding a JSON sink flips `has_structured_sink` too.
+        index.add_rule(SinkRule::new(
+            4,
+            SinkTarget::Stdout,
+            20,
+            vec![],
+            FormatStyle::Json,
+            false,
+            None,
+        ));
+        assert!(index.has_structured_sink());
+        assert!(index.needs_event_fields());
     }
 }
